@@ -70,21 +70,22 @@ Lines and columns count from 0, as in the Language Server Protocol (LSP). Add 1 
 
 ### Errors
 
-An error prints as a message with the values and the way to fix it. Match on the variant in code:
+An error prints as a message with the wrong value and a valid one. Match on the variant in code:
 
 | Variant | Meaning |
 |---|---|
 | `.OffsetOutOfRange { offset, last }` | The offset is greater than the length of the text. |
 | `.LineOutOfRange { line, last }` | The text does not have this line. |
 | `.ColumnOutOfRange { line, column, last }` | The column is after the end of the line and its line break. |
-| `.InsideCharacter { start }` | The offset or column is between the bytes of a character, or between the two halves of a surrogate pair. |
+| `.OffsetInsideCharacter { offset, start }` | The offset is between the bytes of a character. |
+| `.ColumnInsideCharacter { line, column, start }` | The column is between the bytes of a character, or between the two halves of its surrogate pair. |
 
 `last` is the greatest valid value. `start` is the byte offset of the character.
 
 ### Cost
 
 - `Index.new` reads the text once. The index does not keep the text, so build a new one when the text changes.
-- An index stores 16 bytes for each line, and 40 bytes for each block of up to 64 bytes with a non-ASCII character. ASCII text outside these blocks costs nothing. Spare capacity can double that.
+- An index stores 16 bytes for each line, and 40 bytes for each block of up to 64 bytes with a non-ASCII character. ASCII text outside these blocks costs nothing. For a large text, spare capacity can double that.
 - `position` does a binary search over the lines. `position`, `offset` and `offset_clamped` search only the blocks of one line. They do not read the text and do not allocate memory. `line` needs no search.
 
 ## License

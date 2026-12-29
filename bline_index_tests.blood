@@ -64,7 +64,7 @@ priv fn Model.position(model: Model, offset: u64) -> Position fails { Error } {
     let .Some(position) = model.positions[offset] else {
         let start = offset
         while model.positions[start] is .None { start -= 1 }
-        fail .InsideCharacter { start }
+        fail .OffsetInsideCharacter { offset, start }
     }
     position
 }
@@ -76,7 +76,7 @@ priv fn Model.offset(model: Model, position: Position) -> u64 fails { Error } {
     if column > last { fail .ColumnOutOfRange { line, column, last } }
     let .Some(offset) = model.columns[line][column] else {
         // `offset_clamped` goes back to the start of the character too.
-        fail .InsideCharacter { start: model.offset_clamped(position) }
+        fail .ColumnInsideCharacter { line, column, start: model.offset_clamped(position) }
     }
     offset
 }
@@ -366,16 +366,20 @@ test "other separators and a byte order mark are normal characters" {
 
 test "each error says what is wrong and what is valid" {
     let index = Index.new("é\nab\r\n")
-    let messages: [(Option<Error>, str); 4] = [
+    let messages: [(Option<Error>, str); 5] = [
         ((try index.position(9, .Utf8)).err(), "offset 9 is after the end of the text; the last valid offset is 7"),
         ((try index.line(3)).err(), "line 3 is after the last line; lines count from 0, and the last one is 2"),
         (
             (try index.offset(at(1, 4), .Utf8)).err(),
-            "column 4 of line 1 is after the end of the line, which has 3 as its last column; use offset_clamped to round down",
+            "column 4 of line 1 is after the last column, which is 3 (lines and columns count from 0); use offset_clamped to get the end of the line",
         ),
         (
             (try index.position(1, .Utf8)).err(),
-            "offset or column is inside the character at byte 0; use the start of the character",
+            "offset 1 is inside the character at byte 0; use std.text.floor_char_boundary to round down",
+        ),
+        (
+            (try index.offset(at(0, 1), .Utf8)).err(),
+            "column 1 of line 0 is inside the character at byte 0 (lines and columns count from 0); use offset_clamped to round down",
         ),
     ]
     for (error, message) in messages {
@@ -410,14 +414,14 @@ test "a lookup does not scan the text" {
     }
 }
 
-/// Traps if a text of 100,000 bytes takes 10,000 steps for each byte. A scan that starts again for each
-/// line or character takes more.
-@budget(max_steps: 1_000_000_000)
+/// Traps if a text of 400,000 bytes takes 125 steps for each byte. A scan that starts again for each
+/// line, character or block takes more.
+@budget(max_steps: 50_000_000)
 priv fn build(text: str) -> Index { Index.new(text) }
 
 test "an index is built in one pass" {
     for part in ["a", "\n", "\r", "é", "aé"] {
-        assert build(repeat(part, 100_000)).len > 99_000
+        assert build(repeat(part, 400_000)).len > 399_000
     }
 }
 

@@ -37,9 +37,11 @@ pub enum Error {
     LineOutOfRange { line: u64, last: u64 },
     /// The column is after the end of the line and its line break.
     ColumnOutOfRange { line: u64, column: u64, last: u64 },
-    /// The offset or column is inside a character: between the bytes of its UTF-8 form, or between
-    /// the two halves of a UTF-16 surrogate pair. `start` is the offset of the character.
-    InsideCharacter { start: u64 },
+    /// The offset is between the bytes of the character at the offset `start`.
+    OffsetInsideCharacter { offset: u64, start: u64 },
+    /// The column is between the bytes of the character at the offset `start`, or between the two
+    /// halves of its UTF-16 surrogate pair.
+    ColumnInsideCharacter { line: u64, column: u64, start: u64 },
 }
 
 impl std.Show for Error {
@@ -47,8 +49,9 @@ impl std.Show for Error {
         s.push(match x {
             .OffsetOutOfRange { offset, last } => "offset $offset is after the end of the text; the last valid offset is $last",
             .LineOutOfRange { line, last } => "line $line is after the last line; lines count from 0, and the last one is $last",
-            .ColumnOutOfRange { line, column, last } => "column $column of line $line is after the end of the line, which has $last as its last column; use offset_clamped to round down",
-            .InsideCharacter { start } => "offset or column is inside the character at byte $start; use the start of the character",
+            .ColumnOutOfRange { line, column, last } => "column $column of line $line is after the last column, which is $last (lines and columns count from 0); use offset_clamped to get the end of the line",
+            .OffsetInsideCharacter { offset, start } => "offset $offset is inside the character at byte $start; use std.text.floor_char_boundary to round down",
+            .ColumnInsideCharacter { line, column, start } => "column $column of line $line is inside the character at byte $start (lines and columns count from 0); use offset_clamped to round down",
         })
     }
 }
@@ -87,8 +90,8 @@ priv struct Skipped {
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
 /// An index stores 16 bytes for each line and 40 bytes for each block of up to 64 bytes with a
-/// non-ASCII character. Spare capacity can double that. A lookup is a binary search over the lines,
-/// over the blocks of one line, or both.
+/// non-ASCII character. For a large text, spare capacity can double that. A lookup is a binary search
+/// over the lines, over the blocks of one line, or both.
 pub struct Index {
     priv len: u64,
     priv lines: Vec<Start>,
@@ -139,7 +142,7 @@ pub fn Index.new(text: str) -> Index {
 /// one column after the `\r`.
 ///
 /// Fails with `OffsetOutOfRange` if `offset` is greater than the length of the text, and with
-/// `InsideCharacter` if it is not at the start of a character.
+/// `OffsetInsideCharacter` if it is not at the start of a character.
 pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails { Error } {
     if offset > index.len { fail .OffsetOutOfRange { offset, last: index.len } }
     let line = index.lines.view_of().partition_point { l => l.offset <= offset } - 1
@@ -147,7 +150,7 @@ pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails {
         return Position { line, column: offset - index.lines[line].offset }
     }
     let start = block.character_start(offset)
-    if start != offset { fail .InsideCharacter { start } }
+    if start != offset { fail .OffsetInsideCharacter { offset, start } }
     Position { line, column: block.count(offset, unit) - index.count_before(line, unit) }
 }
 
@@ -155,8 +158,8 @@ pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails {
 /// `position` accepts, the way there and back returns the same offset.
 ///
 /// Fails with `LineOutOfRange` if the text does not have that line, with `ColumnOutOfRange` if the
-/// column is after the end of the line and its line break, and with `InsideCharacter` if the column is
-/// not at the start of a character.
+/// column is after the end of the line and its line break, and with `ColumnInsideCharacter` if the
+/// column is not at the start of a character.
 pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails { Error } {
     let Position { line, column } = position
     index.line(line)?
@@ -166,7 +169,7 @@ pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails {
     if column <= index.len {
         let (offset, start) = index.offset_at(line, column, unit)
         if offset <= last {
-            if start != offset { fail .InsideCharacter { start } }
+            if start != offset { fail .ColumnInsideCharacter { line, column, start } }
             return offset
         }
     }
