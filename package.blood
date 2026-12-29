@@ -1,0 +1,7 @@
+Package {
+    name: "line_index"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

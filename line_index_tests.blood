@@ -1,0 +1,269 @@
+namespace line_index
+
+priv const UNITS: [Unit; 3] = [.Utf8, .Utf16, .Utf32]
+
+priv fn at(line: u64, column: u64) -> Position { Position { line, column } }
+
+/// The error of an offset that has no position.
+priv fn position_error(index: Index, offset: u64, unit: Unit) -> Option<Error> {
+    (try index.position(offset, unit)).err()
+}
+
+/// The error of a position that has no offset.
+priv fn offset_error(index: Index, line: u64, column: u64, unit: Unit) -> Option<Error> {
+    (try index.offset(at(line, column), unit)).err()
+}
+
+/// Checks that `positions` lists the position of each offset in an ASCII text, in both directions.
+priv fn check_ascii(text: str, positions: [Position]) needs { std.r#test.Asserts } fails { Error } {
+    let index = Index.new(text)
+    assert positions.len() == text.len() + 1
+    for unit in UNITS {
+        for i in 0..positions.len() {
+            assert index.position(i, unit)? == positions[i]
+            assert index.offset(positions[i], unit)? == i
+        }
+    }
+}
+
+test "lines and columns count from 0" {
+    check_ascii("ab\nc", [at(0, 0), at(0, 1), at(0, 2), at(1, 0), at(1, 1)])?
+}
+
+test "an empty text has one empty line" {
+    check_ascii("", [at(0, 0)])?
+    let index = Index.new("")
+    assert index.line(0)? == Line { start: 0, end: 0 }
+    assert offset_error(index, 0, 1, .Utf16) == .Some(.OutOfRange)
+    assert offset_error(index, 1, 0, .Utf16) == .Some(.OutOfRange)
+}
+
+test "a final line break starts an empty line" {
+    check_ascii("a\n", [at(0, 0), at(0, 1), at(1, 0)])?
+    check_ascii("a\r\n", [at(0, 0), at(0, 1), at(0, 2), at(1, 0)])?
+    check_ascii("a", [at(0, 0), at(0, 1)])?
+}
+
+test "each kind of line break ends a line once" {
+    check_ascii("\n\n", [at(0, 0), at(1, 0), at(2, 0)])?
+    check_ascii("\r\r", [at(0, 0), at(1, 0), at(2, 0)])?
+    check_ascii("\r\n\r\n", [at(0, 0), at(0, 1), at(1, 0), at(1, 1), at(2, 0)])?
+    check_ascii("\n\r", [at(0, 0), at(1, 0), at(2, 0)])?
+    check_ascii("\r\r\n", [at(0, 0), at(1, 0), at(1, 1), at(2, 0)])?
+}
+
+test "other separators do not end a line" {
+    // Vertical tab, form feed, next line, line separator and paragraph separator.
+    let text = "a\u{b}b\u{c}c\u{85}d\u{2028}e\u{2029}f"
+    let index = Index.new(text)
+    assert index.line(0)? == Line { start: 0, end: text.len() }
+    assert index.position(text.len(), .Utf32)? == at(0, 11)
+}
+
+/// Checks the columns of the characters in the second line of a text with 1, 2, 3 and 4 byte
+/// characters, in both directions.
+priv fn check_columns(unit: Unit, columns: [u64]) needs { std.r#test.Asserts } fails { Error } {
+    let index = Index.new("é\naé€😀b")
+    let offsets: [u64; 6] = [3, 4, 6, 9, 13, 14]
+    assert columns.len() == offsets.len()
+    for i in 0..offsets.len() {
+        assert index.position(offsets[i], unit)? == at(1, columns[i])
+        assert index.offset(at(1, columns[i]), unit)? == offsets[i]
+    }
+}
+
+test "columns count the chosen unit" {
+    check_columns(.Utf8, [0, 1, 3, 6, 10, 11])?
+    check_columns(.Utf16, [0, 1, 2, 3, 5, 6])?
+    check_columns(.Utf32, [0, 1, 2, 3, 4, 5])?
+}
+
+test "the characters at the limits of each UTF-8 length" {
+    let text = "\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}"
+    let index = Index.new(text)
+    assert [index.offset(at(0, c), .Utf32)? for c in 0..8] == [0, 1, 3, 5, 8, 11, 15, 19]
+    assert index.position(19, .Utf16)? == at(0, 9)
+}
+
+test "a byte order mark is a character" {
+    assert Index.new("\u{feff}a").position(3, .Utf16)? == at(0, 1)
+}
+
+test "an offset out of range fails" {
+    for text in ["", "a", "a\n", "é"] {
+        let index = Index.new(text)
+        for unit in UNITS {
+            assert position_error(index, text.len(), unit) == .None
+            assert position_error(index, text.len() + 1, unit) == .Some(.OutOfRange)
+            assert position_error(index, std.u64.MAX, unit) == .Some(.OutOfRange)
+        }
+    }
+}
+
+test "an offset inside a character fails" {
+    // The characters start at 0, 2, 5 and 9.
+    let index = Index.new("é€😀😀")
+    for unit in UNITS {
+        for offset in [1u64, 3, 4, 6, 7, 8, 10, 11, 12] {
+            assert position_error(index, offset, unit) == .Some(.InsideCharacter)
+        }
+    }
+}
+
+test "a line or column out of range fails" {
+    let index = Index.new("ab\ncd\r\nef")
+    for unit in UNITS {
+        // The column after a line break is the start of the next line, which has its own position.
+        assert offset_error(index, 0, 3, unit) == .Some(.OutOfRange)
+        assert offset_error(index, 1, 4, unit) == .Some(.OutOfRange)
+        assert offset_error(index, 2, 3, unit) == .Some(.OutOfRange)
+        assert offset_error(index, 3, 0, unit) == .Some(.OutOfRange)
+        assert offset_error(index, 2, std.u64.MAX, unit) == .Some(.OutOfRange)
+        assert offset_error(index, std.u64.MAX, 0, unit) == .Some(.OutOfRange)
+    }
+    // Column 3 would be inside the emoji of the next line.
+    assert offset_error(Index.new("a\n😀"), 0, 3, .Utf16) == .Some(.OutOfRange)
+}
+
+test "a column inside a character fails" {
+    let index = Index.new("é\n😀😀")
+    assert offset_error(index, 0, 1, .Utf8) == .Some(.InsideCharacter)
+    for column in [1u64, 2, 3, 5, 6, 7] {
+        assert offset_error(index, 1, column, .Utf8) == .Some(.InsideCharacter)
+    }
+    for column in [1u64, 3] {
+        assert offset_error(index, 1, column, .Utf16) == .Some(.InsideCharacter)
+    }
+}
+
+test "offset_clamped moves an invalid position back" {
+    let index = Index.new("ab\r\né😀\ncd")
+    for unit in UNITS {
+        assert index.offset_clamped(at(0, 1), unit) == 1
+        assert index.offset_clamped(at(0, 2), unit) == 2
+        // Column 3 is between `\r` and `\n`, after the end of the line.
+        assert index.offset_clamped(at(0, 3), unit) == 2
+        assert index.offset_clamped(at(0, std.u64.MAX), unit) == 2
+        assert index.offset_clamped(at(1, 7), unit) == 10
+        assert index.offset_clamped(at(2, 9), unit) == 13
+        assert index.offset_clamped(at(3, 0), unit) == 13
+        assert index.offset_clamped(at(std.u64.MAX, std.u64.MAX), unit) == 13
+    }
+    assert index.offset_clamped(at(1, 1), .Utf8) == 4
+    assert index.offset_clamped(at(1, 5), .Utf8) == 6
+    assert index.offset_clamped(at(1, 2), .Utf16) == 6
+    assert index.offset_clamped(at(1, 3), .Utf16) == 10
+}
+
+test "a line is the range without its line break" {
+    let text = "ab\ncd\r\n\ré"
+    let index = Index.new(text)
+    let lines: [str; 4] = ["ab", "cd", "", "é"]
+    for i in 0..lines.len() {
+        let line = index.line(i)?
+        assert text[line.start..line.end] == lines[i]
+    }
+    assert (try index.line(4)).err() == .Some(.OutOfRange)
+}
+
+/// Traps if two lookups take 20,000 steps. A scan of a text with 100,000 bytes takes more.
+@budget(max_steps: 20_000, max_heap_allocs: 0)
+priv fn look_up_twice(index: Index, offset: u64) -> u64 fails { Error } {
+    index.offset(index.position(offset, .Utf16)?, .Utf16)?
+}
+
+test "a lookup does not scan the text" {
+    // One long line with a new run at every other character, then many short lines.
+    let text = ""
+    for _ in 0..20_000 {
+        text.push("aé")
+    }
+    let end = text.len()
+    for _ in 0..20_000 {
+        text.push("a\n")
+    }
+    let index = Index.new(text)
+    for offset in [end - 2, end, text.len()] {
+        assert look_up_twice(index, offset)? == offset
+    }
+}
+
+/// A text of short lines that mixes line breaks and characters of each UTF-8 length.
+priv fn draw_text(mut t: std.Tape) -> str {
+    let parts = ["a", "b", "\n", "\r", "\r\n", "é", "ß", "€", "漢", "\u{ffff}", "😀", "\u{10000}"]
+    let text = ""
+    for _ in 0..t.pick(24) {
+        text.push(parts[t.pick(parts.len())])
+    }
+    text
+}
+
+/// The position of the character boundary `offset`, counted from the start of the text.
+priv fn slow_position(text: str, offset: u64, unit: Unit) -> Position {
+    let line: u64 = 0
+    let column: u64 = 0
+    let last = std.text.Char(0)
+    for c in text[..offset].chars() {
+        // A `\r` ends its line, except when a `\n` follows.
+        if last == '\r' && c != '\n' {
+            line += 1
+            column = 0
+        }
+        column += match unit {
+            .Utf8 => if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 },
+            .Utf16 => if c < 0x10000 { 1 } else { 2 },
+            .Utf32 => 1,
+        }
+        if c == '\n' {
+            line += 1
+            column = 0
+        }
+        last = c
+    }
+    if last == '\r' && !text[offset..].starts_with("\n") {
+        line += 1
+        column = 0
+    }
+    at(line, column)
+}
+
+test "an offset becomes the right position and comes back" {
+    verify.property(seed: 1, trials: 500) { mut t =>
+        let text = draw_text(mut t)
+        let index = Index.new(text)
+        let good = true
+        for unit in UNITS {
+            for offset in 0..text.len() + 1 {
+                if text.is_char_boundary(offset) {
+                    let position = slow_position(text, offset, unit)
+                    good = good && (try index.position(offset, unit)).ok() == .Some(position)
+                    good = good && (try index.offset(position, unit)).ok() == .Some(offset)
+                } else {
+                    good = good && position_error(index, offset, unit) == .Some(.InsideCharacter)
+                }
+            }
+        }
+        good
+    }
+}
+
+test "a position either fails or comes back" {
+    verify.property(seed: 2, trials: 500) { mut t =>
+        let text = draw_text(mut t)
+        let index = Index.new(text)
+        let good = true
+        for unit in UNITS {
+            for line in 0..8 {
+                for column in 0..16 {
+                    let clamped = index.offset_clamped(at(line, column), unit)
+                    good = good && text.is_char_boundary(clamped)
+                    if (try index.offset(at(line, column), unit)).ok() is .Some(offset) {
+                        good = good && (try index.position(offset, unit)).ok() == .Some(at(line, column))
+                        good = good && clamped <= offset
+                    }
+                }
+            }
+        }
+        good
+    }
+}

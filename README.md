@@ -1,0 +1,81 @@
+# line_index
+
+A Blood library that converts between byte offsets in a UTF-8 text and line and column positions, in both directions. You build an index once and then look up many positions. It is for parsers, linters and language servers.
+
+## Install
+
+```sh
+blood pkg add github:ueberBrot/blood-line-index@v0.1.0 --name line_index
+```
+
+The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
+
+## Example
+
+This is [`examples/basic_tests.blood`](examples/basic_tests.blood).
+
+```blood
+namespace examples.basic
+
+test "convert between offsets and positions" {
+    let text = "let a = 1\nlet 😀 = 2\n"
+    let index = line_index.Index.new(text)
+
+    // The `=` in the second line. The emoji has 4 bytes and 2 UTF-16 code units.
+    let offset = text.find("= 2")?
+    let position = index.position(offset, .Utf16)?
+    assert position == line_index.Position { line: 1, column: 7 }
+    assert index.offset(position, .Utf16)? == offset
+
+    let line = index.line(position.line)?
+    assert text[line.start..line.end] == "let 😀 = 2"
+}
+```
+
+## Behavior
+
+```blood
+pub fn Index.new(text: str) -> Index
+pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails { Error }
+pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails { Error }
+pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64
+pub fn Index.line(index: Index, number: u64) -> Line fails { Error }
+```
+
+Lines and columns count from 0, as in the Language Server Protocol (LSP). Add 1 to each to show them to a person.
+
+`unit` is what a column counts:
+
+| Unit | A column counts | `é` | `€` | `😀` |
+|---|---|---|---|---|
+| `.Utf8` | bytes | 2 | 3 | 4 |
+| `.Utf16` | UTF-16 code units, the LSP default | 1 | 1 | 2 |
+| `.Utf32` | code points | 1 | 1 | 1 |
+
+### Lines
+
+- A line ends with `\n`, `\r\n` or a lone `\r`, as in LSP. Other separators, such as U+2028, do not end a line.
+- A text that ends with a line break has an empty last line. An empty text has one empty line.
+- `line` returns the byte offsets where a line starts and ends, without its line break.
+
+### Offsets and positions
+
+- `position` accepts each offset at the start of a character, and the length of the text. `offset` returns the same offset for the result.
+- The line break belongs to the line that it ends. In `"ab\r\n"`, the `\r` is at column 2 and the `\n` at column 3.
+- An offset after the end of the text fails with `OutOfRange`. So does a line that the text does not have, or a column after the end of the line and its line break.
+- An offset between the bytes of a character fails with `InsideCharacter`. So does a column between those bytes or between the two halves of a surrogate pair.
+- `offset_clamped` never fails. Use it for positions from an editor:
+  - A column after the end of the line gives the end of the line, before its line break. LSP requires this.
+  - A line after the last one gives the end of the text.
+  - A column inside a character gives the start of that character.
+- A byte order mark at the start of the text counts as a character. If your editor does not count it, remove it before you build the index.
+
+### Cost
+
+- `Index.new` reads the text once. The index does not keep the text, so build a new one when the text changes.
+- An index stores 16 bytes for each line, and 40 bytes for each run of neighboring non-ASCII characters with the same UTF-8 length.
+- `position`, `offset` and `offset_clamped` do a few binary searches over the lines and runs. They do not read the text and do not allocate memory. `line` reads one entry.
+
+## License
+
+[ISC](LICENSE)

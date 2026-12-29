@@ -1,0 +1,207 @@
+/// Converts between byte offsets in a UTF-8 text and line and column positions.
+namespace line_index
+
+/// What a column counts. The names match the position encodings of the Language Server Protocol.
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    /// Bytes.
+    Utf8,
+    /// UTF-16 code units, the default of the Language Server Protocol. A character above U+FFFF,
+    /// such as an emoji, counts as 2.
+    Utf16,
+    /// Unicode code points.
+    Utf32,
+}
+
+/// A place in a text. Both numbers count from 0. Add 1 to each to show them to a person.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub line: u64,
+    pub column: u64,
+}
+
+/// The byte offsets where a line starts and ends. `end` is the offset of its line break, or the end
+/// of the text.
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The text does not have this offset, line or column.
+    OutOfRange,
+    /// The offset or column is inside a character: between the bytes of its UTF-8 form, or between
+    /// the two halves of a UTF-16 surrogate pair.
+    InsideCharacter,
+}
+
+/// Neighboring characters that all have `width` bytes. `width` is 2, 3 or 4.
+@derive(Copy)
+priv struct Run {
+    start: u64,
+    end: u64,
+    width: u64,
+    /// The UTF-16 code units and the code points in the text before `start`.
+    utf16: u64,
+    utf32: u64,
+}
+
+/// The line breaks and non-ASCII characters of one text. It does not keep the text. If the text
+/// changes, build a new index.
+///
+/// A line ends with `\n`, `\r\n` or a lone `\r`. The line break belongs to the line that it ends,
+/// so a text that ends with a line break has an empty last line. An empty text has one empty line.
+///
+/// An index stores 16 bytes for each line and 40 bytes for each run of non-ASCII characters with the
+/// same UTF-8 length. A lookup is a few binary searches over those lists.
+pub struct Index {
+    priv len: u64,
+    priv lines: Vec<Line>,
+    priv runs: Vec<Run>,
+}
+
+/// Reads `text` once from start to end.
+pub fn Index.new(text: str) -> Index {
+    let bytes: [u8] = text
+    let lines: Vec<Line> = []
+    let runs: Vec<Run> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == '\n' || byte == '\r' {
+            lines.push(Line { start, end: at })
+            at += if byte == '\r' && at + 1 < bytes.len() && bytes[at + 1] == '\n' { 2 } else { 1 }
+            start = at
+        } else if byte < 0x80 {
+            at += 1
+        } else {
+            let width: u64 = if byte < 0xe0 { 2 } else if byte < 0xf0 { 3 } else { 4 }
+            add_character(mut runs, at, width)
+            at += width
+        }
+    }
+    lines.push(Line { start, end: at })
+    Index { len: at, lines, runs }
+}
+
+/// Returns the position of the byte `offset`.
+///
+/// The length of the text is a valid offset. The offset between `\r` and `\n` is a valid offset too,
+/// one column after the `\r`.
+///
+/// Fails with `OutOfRange` if `offset` is greater than the length of the text, and with
+/// `InsideCharacter` if it is not at the start of a character.
+pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails { Error } {
+    if offset > index.len { fail .OutOfRange }
+    let count = count_before(index.runs, offset, unit)
+    if offset_at(index.runs, count, unit) != offset { fail .InsideCharacter }
+    let line = index.lines.view_of().partition_point { l => l.start <= offset } - 1
+    Position { line, column: count - count_before(index.runs, index.lines[line].start, unit) }
+}
+
+/// Returns the byte offset of `position`. It is the inverse of `position`: for each offset that
+/// `position` accepts, the way there and back returns the same offset.
+///
+/// Fails with `OutOfRange` if the text does not have that line, or if the column is after the end of
+/// the line and its line break. Fails with `InsideCharacter` if the column is not at the start of a
+/// character.
+pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails { Error } {
+    let line = index.line(position.line)?
+    // A column never counts more than the bytes. This also keeps the sum below from overflowing.
+    if position.column > index.len - line.start { fail .OutOfRange }
+    let count = count_before(index.runs, line.start, unit) + position.column
+    let last = match index.lines.get_view(position.line + 1) {
+        // The last column of this line is just before the next line.
+        .Some(next) => count_before(index.runs, next.start, unit) - 1,
+        .None => count_before(index.runs, index.len, unit),
+    }
+    if count > last { fail .OutOfRange }
+    let offset = offset_at(index.runs, count, unit)
+    if count_before(index.runs, offset, unit) != count { fail .InsideCharacter }
+    offset
+}
+
+/// Returns the byte offset of `position`, or of a valid position before it. It never fails. Use it
+/// for positions from an editor.
+///
+/// A column after the end of the line gives the end of the line, as the Language Server Protocol
+/// requires. The end of the line is before its line break. A line after the last one gives the end
+/// of the text. A column inside a character gives the start of that character.
+pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64 {
+    if position.line >= index.lines.len() { return index.len }
+    let line = index.lines[position.line]
+    let start = count_before(index.runs, line.start, unit)
+    let end = count_before(index.runs, line.end, unit)
+    if position.column >= end - start { return line.end }
+    offset_at(index.runs, start + position.column, unit)
+}
+
+/// Returns where line `number` starts and ends, without its line break. Lines count from 0.
+///
+/// Fails with `OutOfRange` if the text does not have that line.
+pub fn Index.line(index: Index, number: u64) -> Line fails { Error } {
+    if number >= index.lines.len() { fail .OutOfRange }
+    index.lines[number]
+}
+
+/// Adds the character with `width` bytes at the offset `at`.
+priv fn add_character(mut runs: Vec<Run>, at: u64, width: u64) {
+    let last = runs.len()
+    if last > 0 && runs[last - 1].end == at && runs[last - 1].width == width {
+        runs[last - 1].end += width
+        return
+    }
+    let utf16: u64 = if last == 0 { at } else { count_in(runs[last - 1], at, .Utf16) }
+    let utf32: u64 = if last == 0 { at } else { count_in(runs[last - 1], at, .Utf32) }
+    runs.push(Run { start: at, end: at + width, width, utf16, utf32 })
+}
+
+/// The units before `run`.
+priv fn first_count(run: Run, unit: Unit) -> u64 {
+    match unit {
+        .Utf8 => run.start,
+        .Utf16 => run.utf16,
+        .Utf32 => run.utf32,
+    }
+}
+
+/// The units in one character of `run`.
+priv fn units_each(run: Run, unit: Unit) -> u64 {
+    match unit {
+        .Utf8 => run.width,
+        .Utf16 => if run.width == 4 { 2 } else { 1 },
+        .Utf32 => 1,
+    }
+}
+
+/// The units before `offset`, which is in `run` or in the ASCII text after it. Inside a character,
+/// it is the count before that character.
+priv fn count_in(run: Run, offset: u64, unit: Unit) -> u64 {
+    let end = std.num.min(offset, run.end)
+    first_count(run, unit) + (end - run.start) / run.width * units_each(run, unit) + (offset - end)
+}
+
+/// The units in the text before `offset`. Inside a character, it is the count before that character.
+priv fn count_before(runs: [Run], offset: u64, unit: Unit) -> u64 {
+    let i = runs.partition_point { r => r.start <= offset }
+    if i == 0 { offset } else { count_in(runs[i - 1], offset, unit) }
+}
+
+/// The offset that has `count` units before it. Inside a character, it is the start of that
+/// character.
+priv fn offset_at(runs: [Run], count: u64, unit: Unit) -> u64 {
+    let i = runs.partition_point { r => first_count(r, unit) <= count }
+    if i == 0 { return count }
+    let run = runs[i - 1]
+    let units = count - first_count(run, unit)
+    let characters = (run.end - run.start) / run.width
+    let each = units_each(run, unit)
+    if units < characters * each {
+        run.start + units / each * run.width
+    } else {
+        run.end + units - characters * each
+    }
+}
