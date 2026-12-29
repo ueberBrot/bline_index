@@ -200,6 +200,147 @@ test "each line break and character at each place around the edge of a block" {
     }
 }
 
+/// The same around the edges between the chunks of `Index.new`, and around the length from which it
+/// makes room for lines in another way. The rest of the text decides the kind of the chunks.
+test "each line break and character at each place around the edge of a chunk" {
+    let pairs = small_texts(2)
+    let ends: [str; 7] = ["", "\n", "\r", "\r\n", "é", "€", "😀"]
+    for len in CHUNK - 3..CHUNK + 2 {
+        for pair in pairs {
+            check("${repeat("a", len)}$pair")
+        }
+        for end in ends {
+            check("${repeat("a", CHUNK + len)}$end")
+            check("€\r\n${repeat("a", len - 5)}$end${repeat("b", 70)}")
+            check("${repeat("a\n", len - len % 2)}${repeat("c", len % 2)}$end${repeat("b", 70)}é")
+        }
+    }
+}
+
+/// `Index.new` reads a chunk of ASCII without `\r` in another way, and also the chunk after any other one.
+test "each kind of chunk after each other kind" {
+    let parts = ["a", "abc\n", "\n", "abcdef\r\n", "abc\r", "abcde\r\n\n", "é\n", "€", "😀\r\n"]
+    let chunks = [repeat(part, CHUNK) for part in parts]
+    for first in chunks {
+        for second in chunks {
+            check("$first$second")
+            check("$first$second\r\n")
+        }
+    }
+}
+
+/// `Index.new` writes a few lines more than a text has, and the table is after them. So the lines
+/// must be right for each number of free places in front of the table.
+test "each number of lines before the table" {
+    for part in ["a${repeat("b", 62)}\n", "\n\n\n\n\n${repeat("b", 59)}", "\r\n\n${repeat("b", 61)}"] {
+        for len in 0..80 {
+            let before = repeat("\n", len)
+            check("$before${repeat(part, 256)}")
+            check("$before${repeat(part, 500 - len)}")
+        }
+    }
+}
+
+test "far more lines in the rest of a text than at its start" {
+    check("${repeat("a", 2_000)}${repeat("\n", 1_000)}${repeat("a", 1_000)}${repeat("a\n", 1_000)}")
+    check("${repeat("€", 1_500)}${repeat("\r\n", 800)}${repeat("\r", 800)}${repeat("\r\n\n", 600)}é")
+}
+
+/// `offset` guesses the place in a long line from the average number of bytes for each column. Here the
+/// guess is far too low or too high.
+test "a long line with narrow and wide characters in different places" {
+    let narrow = repeat("a", 2_000)
+    for wide in ["é", "€", "😀"] {
+        let wide = repeat(wide, 2_000)
+        check("é\n$narrow$wide\n")
+        check("é\n$wide$narrow")
+        check("$narrow$wide$narrow\r\n$wide")
+        check("$wide$narrow$wide\n")
+    }
+}
+
+/// The index of a text of `len` bytes of `😀` and then `text`. It has only the numbers that a lookup
+/// after the first line needs, because a real text of this length takes too much memory. `len` is a
+/// multiple of `CHUNK`, and `text` has a non-ASCII character.
+priv fn wide_index(len: u64, text: str) -> Index {
+    let short = Index.new(text)
+    let before = len / CHUNK
+    let chunks = before + short.len / CHUNK + 1
+    let lines: Vec<u32> = Vec.filled(short.count + 1 + 2 * chunks + WINDOW, 0)
+    let table = short.count + 1
+    for line in 1..short.count + 1 { lines[line] = short.lines[line].wrapping_add((len * 2).to_u32()) }
+    let blocks: Vec<Block> = []
+    for chunk in 0..(before + WIDE_STEP - 1) / WIDE_STEP {
+        let chunk = chunk * WIDE_STEP
+        lines[table + chunk] = 1
+        lines[table + chunks + chunk] = (blocks.len() / 2 + 1).to_u32()
+        for block in 0..4 {
+            let at = chunk * CHUNK + block * 64
+            // Of each 4 bytes, 2 do not start a UTF-16 code unit and 3 do not start a character.
+            blocks.push(Block { inside: 0xeeee_eeee_eeee_eeee, before16: (at / 2).to_u32(), before32: (at / 4 * 3).to_u32() })
+        }
+    }
+    for chunk in 0..short.len / CHUNK + 1 {
+        lines[table + before + chunk] = short.lines[short.table + chunk]
+        lines[table + chunks + before + chunk] = short.lines[short.table + short.len / CHUNK + 1 + chunk] + (blocks.len() / 2).to_u32()
+    }
+    for block in short.blocks {
+        let Block { inside, before16, before32 } = block
+        blocks.push(Block { inside, before16: before16.wrapping_add((len / 2).to_u32()), before32: before32.wrapping_add((len / 4 * 3).to_u32()) })
+    }
+    Index { len: len + short.len, count: short.count, lines, table, blocks }
+}
+
+/// Compares the lookups in `text` after `len` bytes of `😀` with the lookups in `text` alone.
+priv fn check_wide(len: u64, text: str) needs { std.test.Asserts } fails { Error } {
+    let short = Index.new(text)
+    let index = wide_index(len, text)
+    for unit in UNITS {
+        let units: u64 = match unit { .Utf8 => len, .Utf16 => len / 2, .Utf32 => len / 4 }
+        for offset in 0..text.len() + 1 {
+            let got = try index.position(len + offset, unit)
+            match (try short.position(offset, unit)) {
+                .Ok(position) => {
+                    let Position { line, column } = position
+                    assert got == .Ok(at(line, if line == 0 { units + column } else { column }))
+                    if line == 0 { continue }
+                    assert index.offset(position, unit)? == len + offset
+                    let far = at(line, column * 2)
+                    assert index.offset_clamped(far, unit) == len + short.offset_clamped(far, unit)
+                },
+                .Err(.OffsetInsideCharacter { start, .. }) => {
+                    assert got == .Err(.OffsetInsideCharacter { offset: len + offset, start: len + start })
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+    for number in 1..short.count {
+        let Line { start, end } = short.line(number)?
+        assert index.line(number)? == Line { start: len + start, end: len + end }
+    }
+}
+
+/// Up to 2 GB, `lines` and `blocks` have the whole numbers. After that, they have the low 32 bits.
+test "a text of more than 2 GB" {
+    let text = "${repeat("a€", 300)}\n${repeat("é\n", 600)}${repeat("b", 600)}\r\n${repeat("c\r", 200)}${repeat("😀é", 500)}\r\n"
+    // The numbers after the two last lengths start at 0 again in different places of `text`. The last length
+    // is also just before a multiple of `WIDE_STEP`.
+    for len in [1u64 << 31, 1 << 32, (1 << 32) - 1024, (1 << 32) / 3 * 4 / CHUNK * CHUNK, (1 << 33) - 1024] {
+        check_wide(len, text)?
+    }
+}
+
+test "a text of about 2 GB" {
+    let len: u64 = (1 << 31) - 1024
+    for total in WIDE - 3..WIDE + 4 {
+        check_wide(len, "é\n${repeat("a", total - len - 5)}\r\n")?
+        check_wide(len, "é\r\n${repeat("a", total - len - 4)}")?
+    }
+    // A line that starts exactly where the numbers start at 0 again.
+    for end in [1u64 << 31, 1 << 32] { check_wide(end - CHUNK, "é${repeat("\n", 2 * CHUNK)}")? }
+}
+
 // Random long texts.
 
 /// Line breaks, the first and last character of each UTF-8 length, and characters that must not have
@@ -247,37 +388,46 @@ priv fn note_cases(mut reach: verify.ReachTracker, text: str) {
             reach.sometimes("an edge inside $wide bytes", width == wide && !text.is_char_boundary(edge * 64))
         }
     }
-    note_blocks(mut reach, text)
+    note_chunks(mut reach, text)
 }
 
-/// Notes the hard cases for the blocks of `Index.new`. A block ends before a character that does not fit,
-/// so the blocks after it do not start at a multiple of 64.
-priv fn note_blocks(mut reach: verify.ReachTracker, text: str) {
+/// Notes the hard cases for the chunks of `Index.new`.
+priv fn note_chunks(mut reach: verify.ReachTracker, text: str) {
     let bytes: [u8] = text
-    let start: u64 = 0
-    // The stored blocks since the last line break.
     let stored: u64 = 0
-    while start < bytes.len() {
-        let block = bytes[start..std.num.min(start + 64, bytes.len())]
-        let has_break = block.any { b => is_break(b) }
-        if start % 64 != 0 {
-            reach.sometimes("`\\r\\n` over an edge that moved", bytes[start - 1] == '\r' && bytes[start] == '\n')
-            reach.sometimes("a line that starts at an edge that moved", is_break(bytes[start - 1]) && bytes[start] != '\n')
+    let lines: u64 = 0
+    for number in 0..bytes.len() / CHUNK + 1 {
+        let start = number * CHUNK
+        let chunk = bytes[start..std.num.min(start + CHUNK, bytes.len())]
+        let has_other = chunk.any { b => b >= 0x80 }
+        if has_other { stored += 1 }
+        let last = start + CHUNK >= bytes.len()
+        reach.sometimes("a last chunk that is ASCII, after a stored one", last && !has_other && stored > 0)
+        reach.sometimes("an empty last chunk", chunk.is_empty() && number > 0)
+
+        let crlf: u64 = 0
+        let breaks: u64 = 0
+        let most: u64 = 0
+        let in_block: u64 = 0
+        for i in 0..chunk.len() {
+            if i % 64 == 0 { in_block = 0 }
+            let ends = chunk[i] == '\n' || chunk[i] == '\r' && !text[start + i + 1..].starts_with("\n")
+            if !ends { continue }
+            breaks += 1
+            in_block += 1
+            most = std.num.max(most, in_block)
+            if text[..start + i + 1].ends_with("\r\n") { crlf += 1 }
         }
-        if block.any({ b => b >= 0x80 }) {
-            let end = text.floor_char_boundary(start + 64)
-            for cut in 0..4 {
-                reach.sometimes("a block that is $cut bytes shorter", block.len() == 64 && end == start + 64 - cut)
-            }
-            stored = if has_break { 0 } else { stored + 1 }
-            reach.sometimes("a line with three stored blocks", stored == 3)
-            start = end
-        } else {
-            reach.sometimes("an ASCII block after a stored block", stored > 0)
-            stored = 0
-            start += 64
-        }
+        reach.sometimes("a chunk with more lines than `position` compares at once", breaks > WINDOW)
+        reach.sometimes("a chunk with one line break in each of two blocks", breaks > 1 && most == 1)
+        reach.sometimes("a block with more than 8 line breaks", most > 8)
+        reach.sometimes("a chunk with only `\\r\\n`", breaks > 0 && crlf == breaks)
+        reach.sometimes("a chunk with `\\r\\n` and other line breaks", crlf > 0 && crlf < breaks)
+        reach.sometimes("a chunk with only lone `\\r`", breaks > 0 && crlf == 0 && !chunk.any({ b => b == '\n' }))
+        lines += breaks
     }
+    // `Index.new` makes room for more lines when there are more than it expected.
+    let _ = reach.sometimes("many lines in a long text", bytes.len() > 512 && lines > bytes.len() / 20 + 8)
 }
 
 test "long random texts" {
@@ -305,7 +455,7 @@ test "offset_clamped gives a valid offset that is not after the position" {
         let text = draw_text(mut t)
         let index = Index.new(text)
         let unit = UNITS[t.pick(3)]
-        let asked = at(t.pick(index.lines.len() + 2), t.pick(text.len() + 2))
+        let asked = at(t.pick(index.count + 2), t.pick(text.len() + 2))
         t.show("text", std.json.encode(text))
         t.show("asked", asked)
         let offset = index.offset_clamped(asked, unit)
@@ -425,14 +575,28 @@ test "an index is built in one pass" {
     }
 }
 
+/// Traps if the index of an ASCII text with normal lines takes more than one allocation.
+@budget(max_heap_allocs: 1)
+priv fn build_ascii(text: str) -> Index { Index.new(text) }
+
 test "an index stores each line and each block once" {
-    // `é` is at offset 63, so it starts the second block. The ASCII text after that has no block.
-    // U+007F is ASCII.
+    // `é` is at offset 63, so the first chunk has all the non-ASCII characters. The ASCII text after that
+    // has only the counts at the end. U+007F is ASCII.
     let index = Index.new("€${repeat("a", 60)}é${repeat("\u{7f}", 1_000)}\n")
-    assert index.lines.len() == 2
-    assert index.blocks.len() == 2
-    // A block has room for 21 characters of 3 bytes.
-    assert Index.new(repeat("€", 6_300)).blocks.len() == 100
-    assert std.mem.size_of<Start>() == 16
-    assert std.mem.size_of<Block>() == 40
+    assert index.count == 2
+    assert index.blocks.len() == 5
+    // 24 chunks and a part of one.
+    assert Index.new(repeat("€", 6_300)).blocks.len() == 25 * 4
+    assert build_ascii(repeat("let answer = compute(1)\n", 4_000)).blocks.is_empty()
+    assert std.mem.size_of<Block>() == 16
+}
+
+test "an index has little spare capacity" {
+    for part in ["a", "\n", "\r\n", "let a = 1;\n", "${repeat("a", 40)}\n", "€", "é\n", "é${repeat("a", 2_400)}"] {
+        let text = repeat(part, 400_000)
+        let index = Index.new(text)
+        let chunks = text.len() / CHUNK + 1
+        assert index.lines.cap() <= index.count * 9 / 8 + 2 * chunks + 5_000
+        assert index.blocks.cap() <= index.blocks.len() * 3 / 2 + 80
+    }
 }

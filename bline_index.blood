@@ -56,31 +56,27 @@ impl std.Show for Error {
     }
 }
 
-/// Where a line starts.
-@derive(Copy)
-priv struct Start {
-    offset: u64,
-    /// Two times the number of blocks that start before the line, plus 1 if the line comes after `\r\n`.
-    packed: u64,
-}
+/// The bytes of the text that `Index.new` reads in one step, and that one entry of the table covers.
+priv const CHUNK: u64 = 256
 
-/// Up to 64 bytes of the text with a non-ASCII character. A character is never split between two
-/// blocks, so a block can be a few bytes shorter. Text that is not in a block is ASCII.
+/// The number of lines that `position` compares at once.
+priv const WINDOW: u64 = 16
+
+/// From this length on, the numbers of an index do not fit into 32 bits.
+priv const WIDE: u64 = (1 << 31) - 1
+
+/// The chunks in 2^29 bytes. No number of an index grows by 2^32 there. See `wide_lines_up_to`.
+priv const WIDE_STEP: u64 = 1 << 21
+
+/// 64 bytes of the text. It starts at a multiple of 64.
 @derive(Copy)
 priv struct Block {
-    start: u64,
-    utf16: Skipped,
-    utf32: Skipped,
-}
-
-/// The bytes that do not start a unit. An offset minus the skipped bytes before it is the number of
-/// units before it.
-@derive(Copy)
-priv struct Skipped {
-    /// The number of these bytes in the text before the block.
-    before: u64,
-    /// Bit `i` is set if byte `i` of the block is one of them.
-    bits: u64,
+    /// Bit `i` is set if byte `i` is not the first byte of a character.
+    inside: u64,
+    /// The bytes in the text before the block that do not start a UTF-16 code unit.
+    before16: u32,
+    /// The bytes in the text before the block that do not start a character.
+    before32: u32,
 }
 
 /// The line breaks and non-ASCII characters of one text. It does not keep the text. If the text
@@ -89,51 +85,366 @@ priv struct Skipped {
 /// A line ends with `\n`, `\r\n` or a lone `\r`. The line break belongs to the line that it ends,
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
-/// An index stores 16 bytes for each line and 40 bytes for each block of up to 64 bytes with a
-/// non-ASCII character. For a large text, spare capacity can double that. A lookup is a binary search
-/// over the lines, over the blocks of one line, or both.
+/// An index stores 4 bytes for each line and 8 bytes for each chunk of 256 bytes. A chunk with a non-ASCII
+/// character takes 64 bytes more. Spare capacity can add to that. A lookup by offset goes straight to the
+/// lines of one chunk. In a text with non-ASCII characters, a lookup by column searches in one line.
 pub struct Index {
     priv len: u64,
-    priv lines: Vec<Start>,
+    /// The number of lines.
+    priv count: u64,
+    /// Three lists in one allocation:
+    ///
+    /// - Two times the start of each line, minus 1 if the line comes after `\r\n`. So half of it, minus 1,
+    ///   is the end of the line before. One more entry ends the last line, as if a line break came after
+    ///   the text. Unused entries can follow.
+    /// - From `table` on, for each chunk, the number of lines that start up to its first byte.
+    /// - For each chunk, the place of its blocks. See `find`.
+    ///
+    /// `WINDOW` zeros at the end let `line_of` always read a full window.
+    priv lines: Vec<u32>,
+    priv table: u64,
+    /// The four blocks of each chunk with a non-ASCII character. If the last chunk has none, but another
+    /// one does, one more block has the counts at the end of the text.
     priv blocks: Vec<Block>,
+}
+
+priv struct Builder {
+    len: u64,
+    /// The number of chunks. The last one is shorter than `CHUNK`, and can be empty.
+    chunks: u64,
+    /// The number of lines so far. It is always less than the number of entries before the table.
+    count: u64,
+    /// See `Index.lines`. The table already has its place at the end.
+    lines: Vec<u32>,
+    blocks: Vec<Block>,
+    /// The `inside` of the last stored block.
+    inside: u64,
+    before16: u64,
+    before32: u64,
+    /// The last chunk had a `\r` or a non-ASCII character, so the next one probably has one too.
+    special: bool,
 }
 
 /// Reads `text` once from start to end.
 pub fn Index.new(text: str) -> Index {
     let bytes: [u8] = text
-    let lines: Vec<Start> = [Start { offset: 0, packed: 0 }]
-    let blocks: Vec<Block> = []
-    let before16: u64 = 0
-    let before32: u64 = 0
-    let at: u64 = 0
-    while at < bytes.len() {
-        let start = at
-        let block = std.simd.u8x64.load_tail(bytes, start, 0)
-        let next = std.simd.u8x64.load_tail(bytes, start + 1, 0)
-        // The last byte of each line break.
-        let ends = ((block == '\n') | ((block == '\r') & (next != '\n'))).bitmask()
-        at += 64
-        if (block >= 0x80).any() {
-            at = text.floor_char_boundary(at)
-            let inside = ((block & std.simd.u8x64.splat(0xc0)) == 0x80).bitmask() & std.u64.mask_below(at - start)
-            // The second byte of a 4-byte character starts the second half of its surrogate pair.
-            let inside16 = inside & ~((block >= 0xf0).bitmask() << 1)
-            blocks.push(Block {
-                start,
-                utf16: Skipped { before: before16, bits: inside16 },
-                utf32: Skipped { before: before32, bits: inside },
-            })
-            before16 += inside16.popcount()
-            before32 += inside.popcount()
-        }
-        while ends != 0 {
-            let end = start + ends.trailing_zeros()
-            let after_crlf = end > 0 && bytes[end - 1] == '\r' && bytes[end] == '\n'
-            lines.push(Start { offset: end + 1, packed: blocks.len() * 2 + (if after_crlf { 1 } else { 0 }) })
-            ends = ends.clear_lowest()
+    let len = bytes.len()
+    let chunks = len / CHUNK + 1
+    // Room for a line in every 20 bytes. For a long text, `grow` knows better how many there are.
+    let room = std.num.min(len / 20, 4096) + 8 + 2 * chunks + WINDOW
+    let builder = Builder {
+        len
+        chunks
+        // The first line starts at 0.
+        count: 1
+        // For a short text, a copy of a fixed size is faster than `Vec.filled`.
+        lines: if len < 2 * CHUNK { [0u32; 52].to_vec() } else { Vec.filled(room, 0) }
+        blocks: []
+        inside: 0
+        before16: 0
+        before32: 0
+        special: false
+    }
+    let chunk: u64 = 0
+    while chunk < chunks - 1 {
+        if builder.special {
+            chunk = builder.add_specials(bytes, chunk)
+        } else if builder.add_plain(chunk, load(bytes, chunk * CHUNK)) {
+            chunk += 1
+        } else {
+            builder.special = true
         }
     }
-    Index { len: bytes.len(), lines, blocks }
+    let rest = load_rest(bytes, chunk * CHUNK)
+    if builder.special || !builder.add_plain(chunk, rest) { builder.add_special(bytes, chunk, rest) }
+    builder.finish()
+}
+
+/// Four blocks of bytes. A byte of a non-ASCII character is negative.
+@inline(always)
+priv fn load(bytes: [u8], at: u64) -> [simd<i8, 64>; 4] {
+    let chunk = bytes[at..at + CHUNK]
+    [
+        std.simd.i8x64.load(chunk, 0), std.simd.i8x64.load(chunk, 64), std.simd.i8x64.load(chunk, 128),
+        std.simd.i8x64.load(chunk, 192),
+    ]
+}
+
+/// The rest of the text from `at` on, with zeros after it.
+@inline(always)
+priv fn load_rest(bytes: [u8], at: u64) -> [simd<i8, 64>; 4] {
+    let left = bytes.len() - at
+    let zeros = std.simd.i8x64.splat(0)
+    [
+        load_rest_block(bytes, at),
+        if left > 64 { load_rest_block(bytes, at + 64) } else { zeros },
+        if left > 128 { load_rest_block(bytes, at + 128) } else { zeros },
+        if left > 192 { load_rest_block(bytes, at + 192) } else { zeros },
+    ]
+}
+
+@inline(always)
+priv fn load_rest_block(bytes: [u8], at: u64) -> simd<i8, 64> {
+    if at + 64 <= bytes.len() { return std.simd.i8x64.load(bytes, at) }
+    let block = std.simd.u8x64.load_tail(bytes, at, 0).to_array()
+    std.simd.i8x64.load(block, 0)
+}
+
+/// The size of the end of `lines` that is not for lines.
+@inline(always)
+priv fn Builder.table_size(b: Builder) -> u64 { 2 * b.chunks + WINDOW }
+
+/// The fast path for ASCII text without `\r`. Returns `false` and adds nothing if `chunk` is not that.
+@inline(always)
+priv fn Builder.add_plain(mut b: Builder, number: u64, chunk: [simd<i8, 64>; 4]) -> bool {
+    let b0 = chunk[0]
+    let b1 = chunk[1]
+    let b2 = chunk[2]
+    let b3 = chunk[3]
+    // One test for both: `x ^ '\r'` is 0 for `\r`, and negative for a byte of a non-ASCII character.
+    let cr = std.simd.i8x64.splat(13)
+    let least = (b0 ^ cr).min(b1 ^ cr).min((b2 ^ cr).min(b3 ^ cr))
+    if (least <= 0).any() { return false }
+    let entry = b.lines.len() - b.table_size() + number
+    b.lines[entry] = b.count.to_u32()
+    if b.blocks.len() > 0 { b.lines[entry + b.chunks] = (b.blocks.len() / 2).to_u32() }
+    let ends = [(b0 == 10).bitmask(), (b1 == 10).bitmask(), (b2 == 10).bitmask(), (b3 == 10).bitmask()]
+    b.add_lines(number * CHUNK * 2 + 2, ends)
+    true
+}
+
+/// Adds chunks from `first` on, up to one that is plain. Returns the number of the next chunk.
+@inline(never)
+priv fn Builder.add_specials(mut b: Builder, bytes: [u8], first: u64) -> u64 {
+    let number = first
+    while b.special && number < b.chunks - 1 {
+        b.add_special(bytes, number, load(bytes, number * CHUNK))
+        number += 1
+    }
+    number
+}
+
+/// Adds any chunk.
+@inline(always)
+priv fn Builder.add_special(mut b: Builder, bytes: [u8], number: u64, chunk: [simd<i8, 64>; 4]) {
+    let at = number * CHUNK
+    let b0 = chunk[0]
+    let b1 = chunk[1]
+    let b2 = chunk[2]
+    let b3 = chunk[3]
+    // The last byte of each line break. Without a `\r`, that is each `\n`, which is 10.
+    let e0 = (b0 == 10).bitmask()
+    let e1 = (b1 == 10).bitmask()
+    let e2 = (b2 == 10).bitmask()
+    let e3 = (b3 == 10).bitmask()
+    let entry = b.lines.len() - b.table_size() + number
+    b.lines[entry] = b.count.to_u32()
+    b.special = (b0.min(b1).min(b2.min(b3)) < 0).any()
+    b.lines[entry + b.chunks] = (b.blocks.len() / 2 + (if b.special { 1 } else { 0 })).to_u32()
+    if b.special {
+        // The bytes 0x80 to 0xbf.
+        let inside = [(b0 < -64).bitmask(), (b1 < -64).bitmask(), (b2 < -64).bitmask(), (b3 < -64).bitmask()]
+        b.add_blocks(number, inside)
+    }
+    let base = at * 2 + 2
+    let after_cr = at > 0 && bytes[at - 1] == '\r'
+    if after_cr || ((b0 == 13) | (b1 == 13) | (b2 == 13) | (b3 == 13)).any() {
+        b.special = true
+        let c0 = (b0 == 13).bitmask()
+        let c1 = (b1 == 13).bitmask()
+        let c2 = (b2 == 13).bitmask()
+        let c3 = (b3 == 13).bitmask()
+        let before = if after_cr { 1u64 } else { 0 }
+        let next = if at + CHUNK < bytes.len() && bytes[at + CHUNK] == '\n' { 1u64 << 63 } else { 0 }
+        // The `\n` of each `\r\n`.
+        let w0 = e0 & (c0 << 1 | before)
+        let w1 = e1 & (c1 << 1 | c0 >> 63)
+        let w2 = e2 & (c2 << 1 | c1 >> 63)
+        let w3 = e3 & (c3 << 1 | c2 >> 63)
+        e0 |= c0 & ~(e0 >> 1 | e1 << 63)
+        e1 |= c1 & ~(e1 >> 1 | e2 << 63)
+        e2 |= c2 & ~(e2 >> 1 | e3 << 63)
+        e3 |= c3 & ~(e3 >> 1 | next)
+        if (e0 ^ w0 | e1 ^ w1 | e2 ^ w2 | e3 ^ w3) == 0 {
+            // Each line break is `\r\n`.
+            base -= 1
+        } else if (w0 | w1 | w2 | w3) != 0 {
+            b.add_mixed_lines(base, [e0, e1, e2, e3], [w0, w1, w2, w3])
+            return
+        }
+    }
+    b.add_lines(base, [e0, e1, e2, e3])
+}
+
+@inline(always)
+priv fn Builder.add_blocks(mut b: Builder, number: u64, masks: [u64; 4]) {
+    // Without a next chunk, `push` makes the right room.
+    if b.blocks.len() + 5 > b.blocks.cap() && number + 1 < b.chunks { b.reserve_blocks(number) }
+    let previous = b.inside
+    let before16 = b.before16
+    let before32 = b.before32
+    for inside in masks {
+        b.blocks.push(Block { inside, before16: before16.to_u32(), before32: before32.to_u32() })
+        before16 += inside16(inside, previous).popcount()
+        before32 += inside.popcount()
+        previous = inside
+    }
+    b.inside = previous
+    b.before16 = before16
+    b.before32 = before32
+}
+
+/// Makes room for the blocks of chunk `number` and of the next chunks with non-ASCII characters.
+@inline(never)
+priv fn Builder.reserve_blocks(mut b: Builder, number: u64) {
+    let stored = b.blocks.len()
+    let left = b.chunks - number
+    // As many for each chunk as so far, and an eighth more. The start of a text says little about the rest,
+    // so this is limited to 4 times the blocks so far.
+    let expected = (stored / 4 + 1) * left / (number + 1)
+    let more = std.num.min(left, std.num.min(expected * 9 / 8, stored) + 16)
+    b.blocks.reserve(more * 4 + 1)
+}
+
+/// The bits of `inside` for UTF-16, where the last byte of a 4-byte character counts as the start of the
+/// second half of its surrogate pair. `previous` is the `inside` of the block before.
+@inline(always)
+priv fn inside16(inside: u64, previous: u64) -> u64 {
+    inside & ~((inside << 1 | previous >> 63) & (inside << 2 | previous >> 62))
+}
+
+/// Makes room for `more` entries. `base` is from `add_lines`.
+@inline(always)
+priv fn Builder.reserve(mut b: Builder, more: u64, base: u64) {
+    if b.count + more + b.table_size() > b.lines.len() { b.grow(more, base / 2) }
+}
+
+/// Makes room for the rest of the text, if it has as many lines for each byte as the text up to `at`.
+@inline(never)
+priv fn Builder.grow(mut b: Builder, more: u64, at: u64) {
+    let table_size = b.table_size()
+    // In sixteenths of a byte. The 18 below adds an eighth more lines.
+    let bytes_per_line = (at + CHUNK) * 16 / (b.count + more)
+    let size = b.count + more + b.len * 18 / (bytes_per_line + 1) + 64 + table_size
+    let lines: Vec<u32> = Vec.filled(size, 0)
+    let used = lines.slice_mut(0, b.count)
+    used.copy_from(b.lines.view_of()[..b.count])
+    let table = lines.slice_mut(size - table_size, size)
+    table.copy_from(b.lines.view_of()[b.lines.len() - table_size..])
+    b.lines = move lines
+}
+
+/// Adds a line for each bit of `ends`. `base` is the entry in `lines` for a line that starts after bit 0.
+@inline(always)
+priv fn Builder.add_lines(mut b: Builder, base: u64, ends: [u64; 4]) {
+    let e0 = ends[0]
+    let e1 = ends[1]
+    let e2 = ends[2]
+    let e3 = ends[3]
+    let several = e0 & e0.wrapping_sub(1) | e1 & e1.wrapping_sub(1) | e2 & e2.wrapping_sub(1) | e3 & e3.wrapping_sub(1)
+    if several == 0 {
+        // The fast path for long lines, with at most one line break in each block. It writes an entry for
+        // each block, and the next one replaces it if the block has no line break.
+        if (e0 | e1 | e2 | e3) == 0 { return }
+        b.reserve(5, base)
+        let out = b.lines.slice_mut(b.count, b.count + 4)
+        let n: u64 = 0
+        out[0] = entry(base, e0)
+        n += if e0 != 0 { 1 } else { 0 }
+        out[n & 3] = entry(base + 128, e1)
+        n += if e1 != 0 { 1 } else { 0 }
+        out[n & 3] = entry(base + 256, e2)
+        n += if e2 != 0 { 1 } else { 0 }
+        out[n & 3] = entry(base + 384, e3)
+        n += if e3 != 0 { 1 } else { 0 }
+        b.count += n
+        return
+    }
+    let n1 = b.count + e0.popcount()
+    let n2 = n1 + e1.popcount()
+    let n3 = n2 + e2.popcount()
+    let count = n3 + e3.popcount()
+    b.reserve(count - b.count + 4, base)
+    add_block_lines(mut b.lines, b.count, base, e0)
+    add_block_lines(mut b.lines, n1, base + 128, e1)
+    add_block_lines(mut b.lines, n2, base + 256, e2)
+    add_block_lines(mut b.lines, n3, base + 384, e3)
+    b.count = count
+}
+
+/// The entry in `lines` for the line after the first bit of `ends`.
+@inline(always)
+priv fn entry(base: u64, ends: u64) -> u32 { base.wrapping_add(ends.trailing_zeros() << 1).to_u32() }
+
+/// Adds the lines of one block at `count`. Most blocks have at most 4 line breaks, so it always writes 4
+/// entries, which needs no branch. The next block replaces those that are too many.
+@inline(always)
+priv fn add_block_lines(mut lines: Vec<u32>, count: u64, base: u64, ends: u64) {
+    let rest = add_4_lines(mut lines, count, base, ends)
+    if rest != 0 { add_more_lines(mut lines, count + 4, base, rest) }
+}
+
+@inline(never)
+priv fn add_more_lines(mut lines: Vec<u32>, count: u64, base: u64, ends: u64) {
+    let more = ends.popcount()
+    if more > 40 {
+        // The fast path for a block of almost only line breaks. To find the next one takes longer than to
+        // write an entry for each byte, which the next one replaces if the byte does not end a line.
+        let out = lines.slice_mut(count, count + more + 1)
+        let n: u64 = 0
+        for bit in 0..64 {
+            out[n] = base.wrapping_add(bit << 1).to_u32()
+            n += ends >> bit & 1
+        }
+        return
+    }
+    let i = count
+    let rest = ends
+    while rest != 0 {
+        rest = add_4_lines(mut lines, i, base, rest)
+        i += 4
+    }
+}
+
+/// Writes the first 4 lines of `ends`. Returns the rest of `ends`.
+@inline(always)
+priv fn add_4_lines(mut lines: Vec<u32>, count: u64, base: u64, ends: u64) -> u64 {
+    let rest = ends
+    let out = lines.slice_mut(count, count + 4)
+    out[0] = entry(base, rest)
+    rest = rest.clear_lowest()
+    out[1] = entry(base, rest)
+    rest = rest.clear_lowest()
+    out[2] = entry(base, rest)
+    rest = rest.clear_lowest()
+    out[3] = entry(base, rest)
+    rest.clear_lowest()
+}
+
+/// Adds the lines of a chunk in which some line breaks are `\r\n` and others are not.
+@inline(never)
+priv fn Builder.add_mixed_lines(mut b: Builder, base: u64, ends: [u64; 4], crlf: [u64; 4]) {
+    b.reserve(CHUNK, base)
+    for i in 0..4 {
+        let rest = ends[i]
+        while rest != 0 {
+            let bit = rest.trailing_zeros()
+            b.lines[b.count] = (base + i * 128 + bit * 2 - (crlf[i] >> bit & 1)).to_u32()
+            b.count += 1
+            rest = rest.clear_lowest()
+        }
+    }
+}
+
+@inline(always)
+priv fn Builder.finish(move builder: Builder) -> Index {
+    let b = move builder
+    b.lines[b.count] = (b.len * 2 + 2).to_u32()
+    let table = b.lines.len() - b.table_size()
+    if b.blocks.len() > 0 && b.lines[table + 2 * b.chunks - 1] & 1 == 0 {
+        b.blocks.push(Block { inside: 0, before16: b.before16.to_u32(), before32: b.before32.to_u32() })
+    }
+    Index { len: b.len, count: b.count, lines: b.lines, table, blocks: b.blocks }
 }
 
 /// Returns the position of the byte `offset`.
@@ -143,15 +454,16 @@ pub fn Index.new(text: str) -> Index {
 ///
 /// Fails with `OffsetOutOfRange` if `offset` is greater than the length of the text, and with
 /// `OffsetInsideCharacter` if it is not at the start of a character.
+@inline(always) // The call would take a quarter of the time of a lookup in an ASCII text, or more.
 pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails { Error } {
     if offset > index.len { fail .OffsetOutOfRange { offset, last: index.len } }
-    let line = index.lines.view_of().partition_point { l => l.offset <= offset } - 1
-    let .Some(block) = index.find(line, offset, .Utf8) else {
-        return Position { line, column: offset - index.lines[line].offset }
-    }
-    let start = block.character_start(offset)
-    if start != offset { fail .OffsetInsideCharacter { offset, start } }
-    Position { line, column: block.count(offset, unit) - index.count_before(line, unit) }
+    let wide = index.len >= WIDE
+    let (line, start) = if wide { index.wide_line_of(offset) } else { index.line_of(offset) }
+    // The fast path for an ASCII text.
+    if index.blocks.is_empty() { return Position { line, column: offset - start } }
+    let character = index.character_start(offset)
+    if character != offset { fail .OffsetInsideCharacter { offset, start: character } }
+    Position { line, column: (offset - index.skipped(offset, unit, wide)) - (start - index.skipped(start, unit, wide)) }
 }
 
 /// Returns the byte offset of `position`. It is the inverse of `position`: for each offset that
@@ -160,20 +472,29 @@ pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails {
 /// Fails with `LineOutOfRange` if the text does not have that line, with `ColumnOutOfRange` if the
 /// column is after the end of the line and its line break, and with `ColumnInsideCharacter` if the
 /// column is not at the start of a character.
+@inline(always) // As for `position`.
 pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails { Error } {
     let Position { line, column } = position
-    index.line(line)?
+    if line >= index.count { fail .LineOutOfRange { line, last: index.count - 1 } }
+    let (entry, next) = index.entries(line)
+    let start = start_of(entry)
     // The last column of a line is just before the next line.
-    let last = if line + 1 < index.lines.len() { index.lines[line + 1].offset - 1 } else { index.len }
+    let last = start_of(next) - 1
     // No line has more columns than the text has bytes. A greater column could overflow in `offset_at`.
     if column <= index.len {
-        let (offset, start) = index.offset_at(line, column, unit)
+        let (offset, character) = index.offset_at(start, last, column, unit)
         if offset <= last {
-            if start != offset { fail .ColumnInsideCharacter { line, column, start } }
+            if character != offset { fail .ColumnInsideCharacter { line, column, start: character } }
             return offset
         }
     }
-    fail .ColumnOutOfRange { line, column, last: index.position(last, unit)?.column }
+    fail .ColumnOutOfRange { line, column, last: index.last_column(last, unit) }
+}
+
+/// The column of `last`, the last offset of a line. That is always the start of a character.
+@inline(never)
+priv fn Index.last_column(index: Index, last: u64, unit: Unit) -> u64 {
+    match (try index.position(last, unit)) { .Ok(position) => position.column, .Err(_) => 0 }
 }
 
 /// Returns the byte offset of `position`, or of a valid position before it. It never fails. Use it
@@ -186,7 +507,7 @@ pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails {
 pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64 {
     let .Ok(line) = try index.line(position.line) else { return index.len }
     let column = std.num.min(position.column, index.len)
-    let (_, start) = index.offset_at(position.line, column, unit)
+    let (_, start) = index.offset_at(line.start, line.end, column, unit)
     std.num.min(start, line.end)
 }
 
@@ -194,66 +515,255 @@ pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64
 ///
 /// Fails with `LineOutOfRange` if the text does not have that line.
 pub fn Index.line(index: Index, number: u64) -> Line fails { Error } {
-    if number >= index.lines.len() { fail .LineOutOfRange { line: number, last: index.lines.len() - 1 } }
-    let end = index.len
-    if number + 1 < index.lines.len() {
-        let next = index.lines[number + 1]
-        end = next.offset - 1 - next.packed % 2
-    }
-    Line { start: index.lines[number].offset, end }
+    if number >= index.count { fail .LineOutOfRange { line: number, last: index.count - 1 } }
+    let (entry, next) = index.entries(number)
+    Line { start: start_of(entry), end: next / 2 - 1 }
 }
 
-/// The units in the text before `line`.
-priv fn Index.count_before(index: Index, line: u64, unit: Unit) -> u64 {
-    let start = index.lines[line]
-    let blocks = start.packed / 2
-    if blocks == 0 { start.offset } else { index.blocks[blocks - 1].count(start.offset, unit) }
-}
-
-/// The last block that has at most `count` units before it. `count` is in `line`. For `.Utf8`, it is
-/// an offset. `.None` means that the text up to there is ASCII.
+/// The entries of `line` and of the line after it in `lines`.
 @inline(always)
-priv fn Index.find(index: Index, line: u64, count: u64, unit: Unit) -> Option<Block> {
-    let first = index.lines[line].packed / 2
-    let end = if line + 1 < index.lines.len() { index.lines[line + 1].packed / 2 } else { index.blocks.len() }
-    let i = first + index.blocks.view_of()[first..end].partition_point { b => b.start - b.skipped(unit).before <= count }
-    if i == 0 { .None } else { .Some(index.blocks[i - 1]) }
+priv fn Index.entries(index: Index, line: u64) -> (u64, u64) {
+    if index.len >= WIDE { return index.wide_entries(line) }
+    (index.lines[line].to_u64(), index.lines[line + 1].to_u64())
 }
 
-/// The offset of `column` in `line`, and the start of the character there. They differ if the column is
-/// inside a character. A column after the end of the line gives an offset after the end of the line.
-priv fn Index.offset_at(index: Index, line: u64, column: u64, unit: Unit) -> (u64, u64) {
-    let count = index.count_before(line, unit) + column
-    let .Some(block) = index.find(line, count, unit) else { return (count, count) }
-    let Skipped { before, bits } = block.skipped(unit)
-    let units = count + before - block.start
-    // Each skipped byte moves the result, and then there can be more of them before it.
-    let i = units
-    loop {
-        let moved = units + (bits & std.u64.mask_below(i + 1)).popcount()
-        if moved == i { break }
-        i = moved
+/// Where a line starts. For the entry after the last line, that is one byte after the end of the text.
+@inline(always)
+priv fn start_of(entry: u64) -> u64 { (entry + 1) / 2 }
+
+/// The line of `offset`, and where it starts.
+@inline(always)
+priv fn Index.line_of(index: Index, offset: u64) -> (u64, u64) {
+    let chunk = offset / CHUNK
+    // The line of the first byte of the chunk.
+    let first = index.lines[index.table + chunk].to_u64() - 1
+    let key = (offset * 2).to_u32()
+    // The fast path for up to 14 line breaks between that byte and `offset`.
+    let after = (std.simd.u32x16.load_slice(index.lines.view_of(), first) > key).bitmask()
+    let line = first + after.trailing_zeros().to_u64() - 1
+    if after == 0 {
+        let end = if chunk < index.len / CHUNK { index.lines[index.table + chunk + 1].to_u64() } else { index.count }
+        line = first + index.lines.view_of()[first..end].partition_point { entry => entry <= key } - 1
     }
-    (block.start + i, block.character_start(block.start + i))
+    (line, start_of(index.lines[line].to_u64()))
 }
 
-priv fn Block.skipped(block: Block, unit: Unit) -> Skipped {
+/// The offset of `column` in the line from `start` to `end`, and the start of the character there. They
+/// differ if the column is inside a character. A column after the end of the line gives an offset after
+/// the end of the line.
+@inline(always)
+priv fn Index.offset_at(index: Index, start: u64, end: u64, column: u64, unit: Unit) -> (u64, u64) {
+    // The fast path for an ASCII text.
+    if index.blocks.is_empty() { return (start + column, start + column) }
+    index.offset_in_blocks(start, end, column, unit)
+}
+
+@inline(never)
+priv fn Index.offset_in_blocks(index: Index, start: u64, end: u64, column: u64, unit: Unit) -> (u64, u64) {
+    if index.len >= WIDE { return index.wide_offset_in_blocks(start, end, column, unit) }
+    index.search_blocks(start, end, column, unit, false)
+}
+
+@inline(always)
+priv fn Index.search_blocks(index: Index, start: u64, end: u64, column: u64, unit: Unit, wide: bool) -> (u64, u64) {
+    if unit == .Utf8 {
+        let offset = start + column
+        return (offset, if offset > end { offset } else { index.character_start(offset) })
+    }
+    let count = start - index.skipped(start, unit, wide) + column
+    let block = index.find_block(start, end, column, count, unit, wide)
+    let at = block * 64
+    let units = count - index.units_before(block, unit, wide)
+    if index.place(at) & 1 == 0 { return (at + units, at + units) }
+    let (i, _) = index.find(at)
+    let bit = nth_bit(~index.skipped_bits(i, unit), units)
+    let offset = at + bit
+    if bit == 64 || !index.blocks[i].inside.bit(bit) { return (offset, offset) }
+    (offset, index.character_start(offset))
+}
+
+/// The number of the last block that has at most `count` units before it. `count` is the number of units
+/// before `column` in the line from `start` to `end`. The search ends at the end of the line.
+@inline(always)
+priv fn Index.find_block(index: Index, start: u64, end: u64, column: u64, count: u64, unit: Unit, wide: bool) -> u64 {
+    // A unit has 1 to 4 bytes.
+    let low = std.num.min(start + column, end) / 64
+    let high = std.num.min(start + column * 4, end) / 64
+    if high - low > 8 {
+        // The fast path for a long line. It guesses the block from the average of the line, and doubles the
+        // steps away from it until the block is between `low` and `high`.
+        let units = (end - index.skipped(end, unit, wide)) - (start - index.skipped(start, unit, wide))
+        // The bytes for each unit, times 4096.
+        let average = (end - start) * 4096 / (units + 1)
+        let guess = std.num.max(low, std.num.min((start + average * column / 4096) / 64, high))
+        let step: u64 = 1
+        if index.units_before(guess, unit, wide) <= count {
+            low = guess
+            while high - low > step && index.units_before(low + step, unit, wide) <= count {
+                low += step
+                step *= 2
+            }
+            high = std.num.min(high, low + step)
+        } else {
+            high = guess
+            while high - low > step && index.units_before(high - step, unit, wide) > count {
+                high -= step
+                step *= 2
+            }
+            low = std.num.max(low, high - std.num.min(high, step))
+        }
+    }
+    while high - low > 8 {
+        let middle = (low + high + 1) / 2
+        if index.units_before(middle, unit, wide) <= count { low = middle } else { high = middle - 1 }
+    }
+    while low < high && index.units_before(low + 1, unit, wide) <= count { low += 1 }
+    low
+}
+
+/// The place of set bit number `n` of `bits`, or 64 if it has fewer. `n` counts from 0.
+@inline(always)
+@overflow(wrap)
+priv fn nth_bit(bits: u64, n: u64) -> u64 {
+    if n >= 64 { return 64 }
+    let ones: u64 = 0x0101_0101_0101_0101
+    let highs: u64 = 0x8080_8080_8080_8080
+    // Byte `i` of `sums` is the number of set bits in the bytes 0 to `i` of `bits`.
+    let sums = bits - (bits >> 1 & 0x5555_5555_5555_5555)
+    sums = (sums & 0x3333_3333_3333_3333) + (sums >> 2 & 0x3333_3333_3333_3333)
+    sums = (sums + (sums >> 4) & 0x0f0f_0f0f_0f0f_0f0f) * ones
+    // The high bit of each byte whose sum is greater than `n`.
+    let greater = (sums | highs) - (n + 1) * ones & highs
+    if greater == 0 { return 64 }
+    // The place of the first bit of the byte that has bit number `n`, and the number of the bit in it.
+    let first = greater.trailing_zeros() - 7
+    let left = n - (sums << 8 >> first & 0xff)
+    // The same again for the 8 bits of that byte. Byte `i` of `spread` is not 0 if bit `i` is set.
+    let spread = (bits >> first & 0xff) * ones & 0x8040_2010_0804_0201
+    sums = ((spread + 0x7f7f_7f7f_7f7f_7f7f | spread) >> 7 & ones) * ones
+    greater = (sums | highs) - (left + 1) * ones & highs
+    first + greater.trailing_zeros() / 8
+}
+
+/// Half the number of stored blocks before the chunk of `offset`, plus 1 if the chunk has blocks itself.
+/// Blocks come in fours, so without the 1 the number is even.
+@inline(always)
+priv fn Index.place(index: Index, offset: u64) -> u64 {
+    index.lines[index.table + index.len / CHUNK + 1 + offset / CHUNK].to_u64()
+}
+
+/// The block at `offset` and the bit in it. For an ASCII chunk, that is bit 0 of the next stored block,
+/// which has the same bytes to skip before it. So the callers need no branch.
+@inline(always)
+priv fn Index.find(index: Index, offset: u64) -> (u64, u64) {
+    let place = index.place(offset)
+    let within = if place & 1 == 1 { offset % CHUNK } else { 0 }
+    ((place & ~1) * 2 + within / 64, within % 64)
+}
+
+/// The bytes in the text before `offset` that do not start a unit.
+@inline(always)
+priv fn Index.skipped(index: Index, offset: u64, unit: Unit, wide: bool) -> u64 {
+    let (i, bit) = index.find(offset)
+    index.skipped_before(i, offset, unit, wide) + (index.skipped_bits(i, unit) & (1 << bit) - 1).popcount()
+}
+
+/// The units in the text before block number `block` of the text.
+@inline(always)
+priv fn Index.units_before(index: Index, block: u64, unit: Unit, wide: bool) -> u64 {
+    let (i, _) = index.find(block * 64)
+    block * 64 - index.skipped_before(i, block * 64, unit, wide)
+}
+
+/// The bytes in the text before the stored block `i` that do not start a unit. `i` comes from `offset`.
+@inline(always)
+priv fn Index.skipped_before(index: Index, i: u64, offset: u64, unit: Unit, wide: bool) -> u64 {
+    if wide { return index.wide_skipped_before(i, offset, unit) }
+    index.low_skipped_before(i, unit).to_u64()
+}
+
+/// The low 32 bits of `skipped_before`.
+@inline(always)
+priv fn Index.low_skipped_before(index: Index, i: u64, unit: Unit) -> u32 {
     match unit {
-        .Utf8 => Skipped { before: 0, bits: 0 },
-        .Utf16 => block.utf16,
-        .Utf32 => block.utf32,
+        .Utf8 => 0,
+        .Utf16 => index.blocks[i].before16,
+        .Utf32 => index.blocks[i].before32,
     }
 }
 
-/// The units in the text before `offset`, which is in the block or in the ASCII text after it.
-priv fn Block.count(block: Block, offset: u64, unit: Unit) -> u64 {
-    let Skipped { before, bits } = block.skipped(unit)
-    offset - before - (bits & std.u64.mask_below(offset - block.start)).popcount()
+/// Bit `j` is set if byte `j` of the stored block `i` does not start a unit.
+@inline(always)
+priv fn Index.skipped_bits(index: Index, i: u64, unit: Unit) -> u64 {
+    let inside = index.blocks[i].inside
+    match unit {
+        .Utf8 => 0,
+        .Utf16 => inside16(inside, if i == 0 { 0 } else { index.blocks[i - 1].inside }),
+        .Utf32 => inside,
+    }
 }
 
-/// The start of the character at `offset`, which is in the block or in the ASCII text after it.
-priv fn Block.character_start(block: Block, offset: u64) -> u64 {
-    let i = offset - block.start
-    while i < 64 && block.utf32.bits.bit(i) { i -= 1 }
-    block.start + i
+/// The start of the character at `offset`.
+@inline(always)
+priv fn Index.character_start(index: Index, offset: u64) -> u64 {
+    let start = offset
+    loop {
+        let (i, bit) = index.find(start)
+        if !index.blocks[i].inside.bit(bit) { return start }
+        start -= 1
+    }
+}
+
+// Texts of 2 GB and more. For them, `lines` and `blocks` have only the low 32 bits of each number. A lookup
+// finds the other bits from the numbers at every 2^29 bytes before it.
+
+/// The number from `base` to `base` + 2^32 - 1 that has the low 32 bits `low`.
+priv fn widen(low: u32, base: u64) -> u64 { base + low.wrapping_sub(base.to_u32()).to_u64() }
+
+/// The number of lines that start up to the first byte of `chunk`.
+priv fn Index.wide_lines_up_to(index: Index, chunk: u64) -> u64 {
+    let lines: u64 = 0
+    for step in 0..chunk / WIDE_STEP + 1 {
+        lines = widen(index.lines[index.table + step * WIDE_STEP], lines)
+    }
+    widen(index.lines[index.table + chunk], lines)
+}
+
+@inline(never)
+priv fn Index.wide_entries(index: Index, line: u64) -> (u64, u64) { (index.wide_entry(line), index.wide_entry(line + 1)) }
+
+priv fn Index.wide_entry(index: Index, line: u64) -> u64 {
+    // The last step at which `line` has not started yet.
+    let chunk: u64 = 0
+    while chunk + WIDE_STEP <= index.len / CHUNK && index.wide_lines_up_to(chunk + WIDE_STEP) <= line {
+        chunk += WIDE_STEP
+    }
+    widen(index.lines[line], chunk * CHUNK * 2)
+}
+
+@inline(never)
+priv fn Index.wide_line_of(index: Index, offset: u64) -> (u64, u64) {
+    let chunk = offset / CHUNK
+    // The lines that start after the first byte of the chunk, up to the first byte of the next one.
+    let first = index.wide_lines_up_to(chunk)
+    let end = if chunk < index.len / CHUNK { index.wide_lines_up_to(chunk + 1) } else { index.count }
+    let base = (chunk * CHUNK * 2).to_u32()
+    let key = (offset * 2).to_u32().wrapping_sub(base)
+    let line = first + index.lines.view_of()[first..end].partition_point { entry => entry.wrapping_sub(base) <= key } - 1
+    (line, start_of(index.wide_entry(line)))
+}
+
+@inline(never)
+priv fn Index.wide_offset_in_blocks(index: Index, start: u64, end: u64, column: u64, unit: Unit) -> (u64, u64) {
+    index.search_blocks(start, end, column, unit, true)
+}
+
+@inline(never)
+priv fn Index.wide_skipped_before(index: Index, i: u64, offset: u64, unit: Unit) -> u64 {
+    let before: u64 = 0
+    for step in 0..offset / CHUNK / WIDE_STEP + 1 {
+        let (first, _) = index.find(step * WIDE_STEP * CHUNK)
+        before = widen(index.low_skipped_before(first, unit), before)
+    }
+    widen(index.low_skipped_before(i, unit), before)
 }

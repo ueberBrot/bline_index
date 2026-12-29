@@ -85,8 +85,11 @@ An error prints as a message with the wrong value and a valid one. Match on the 
 ### Cost
 
 - `Index.new` reads the text once. The index does not keep the text, so build a new one when the text changes.
-- An index stores 16 bytes for each line, and 40 bytes for each block of up to 64 bytes with a non-ASCII character. ASCII text outside these blocks costs nothing. For a large text, spare capacity can double that.
-- `position` does a binary search over the lines. `position`, `offset` and `offset_clamped` search only the blocks of one line. They do not read the text and do not allocate memory. `line` needs no search.
+- An index stores 4 bytes for each line and 8 bytes for each chunk of 256 bytes. A chunk with a non-ASCII character takes 64 bytes more. Spare capacity can add to that. The smallest index takes 208 bytes.
+- `position` goes straight to the chunk of the offset and searches only the lines that start there. `line` needs no search.
+- `offset` and `offset_clamped` need no search if the text is ASCII, or if `unit` is `.Utf8`. Otherwise they search in the line, and they are slower for a very long line.
+- A lookup does not read the text and does not allocate memory.
+- From 2 GB on, a lookup also reads a few numbers for each 512 MB of the text before it.
 
 ## License
 
