@@ -86,7 +86,8 @@ priv struct Block {
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
 /// An index stores 4 bytes for each line and 8 bytes for each chunk of 256 bytes. A chunk with a non-ASCII
-/// character takes 64 bytes more. Spare capacity can add to that. A lookup by offset goes straight to the
+/// character takes 64 bytes more. Spare capacity can add to that, mostly if a text starts with many short lines
+/// and goes on with long ones, but at most about 100 bytes for each line. A lookup by offset goes straight to the
 /// lines of one chunk. In a text with non-ASCII characters, a lookup by column searches in one line.
 pub struct Index {
     priv len: u64,
@@ -325,7 +326,12 @@ priv fn Builder.grow(mut b: Builder, more: u64, at: u64) {
     let table_size = b.table_size()
     // In sixteenths of a byte. The 18 below adds an eighth more lines.
     let bytes_per_line = (at + CHUNK) * 16 / (b.count + more)
-    let size = b.count + more + b.len * 18 / (bytes_per_line + 1) + 64 + table_size
+    let rest = b.len - at
+    // The start of a text says little about the rest. Room for at least half as many lines as so far keeps the
+    // number of copies small if the end is dense. Room for at most 24 times as many wastes little if only the
+    // start is dense, and lets a text of up to 80 KB grow only once.
+    let expected = std.num.clamp(rest * 18 / (bytes_per_line + 1), b.count / 2, b.count * 24)
+    let size = b.count + more + std.num.min(expected, rest) + 64 + table_size
     let lines: Vec<u32> = Vec.filled(size, 0)
     let used = lines.slice_mut(0, b.count)
     used.copy_from(b.lines.view_of()[..b.count])
@@ -424,7 +430,8 @@ priv fn add_4_lines(mut lines: Vec<u32>, count: u64, base: u64, ends: u64) -> u6
 /// Adds the lines of a chunk in which some line breaks are `\r\n` and others are not.
 @inline(never)
 priv fn Builder.add_mixed_lines(mut b: Builder, base: u64, ends: [u64; 4], crlf: [u64; 4]) {
-    b.reserve(CHUNK, base)
+    // A chunk has up to `CHUNK` line breaks, and `finish` adds one more entry.
+    b.reserve(CHUNK + 1, base)
     for i in 0..4 {
         let rest = ends[i]
         while rest != 0 {
@@ -733,9 +740,12 @@ priv fn Index.wide_lines_up_to(index: Index, chunk: u64) -> u64 {
 priv fn Index.wide_entries(index: Index, line: u64) -> (u64, u64) { (index.wide_entry(line), index.wide_entry(line + 1)) }
 
 priv fn Index.wide_entry(index: Index, line: u64) -> u64 {
-    // The last step at which `line` has not started yet.
+    // The last step at which `line` has not started yet, and the lines up to there.
     let chunk: u64 = 0
-    while chunk + WIDE_STEP <= index.len / CHUNK && index.wide_lines_up_to(chunk + WIDE_STEP) <= line {
+    let lines: u64 = 1
+    while chunk + WIDE_STEP <= index.len / CHUNK {
+        lines = widen(index.lines[index.table + chunk + WIDE_STEP], lines)
+        if lines > line { break }
         chunk += WIDE_STEP
     }
     widen(index.lines[line], chunk * CHUNK * 2)

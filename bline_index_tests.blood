@@ -241,6 +241,20 @@ test "each number of lines before the table" {
     }
 }
 
+/// A chunk of only line breaks after a `\r` adds 256 lines, the most that one chunk can add. For some of
+/// these lengths, the lines then end just before the table.
+test "a chunk with the most lines before the table" {
+    let start = "${repeat("a", CHUNK - 1)}\r${repeat("\n", CHUNK)}"
+    for len in 4_440..4_520 {
+        let text = "$start${repeat("a", len)}"
+        let index = Index.new(text)
+        assert index.count == CHUNK + 1
+        assert index.position(0, .Utf8)? == at(0, 0)
+        assert index.position(text.len(), .Utf8)? == at(CHUNK, len)
+        assert index.line(CHUNK)? == Line { start: 2 * CHUNK, end: text.len() }
+    }
+}
+
 test "far more lines in the rest of a text than at its start" {
     check("${repeat("a", 2_000)}${repeat("\n", 1_000)}${repeat("a", 1_000)}${repeat("a\n", 1_000)}")
     check("${repeat("€", 1_500)}${repeat("\r\n", 800)}${repeat("\r", 800)}${repeat("\r\n\n", 600)}é")
@@ -599,4 +613,18 @@ test "an index has little spare capacity" {
         assert index.lines.cap() <= index.count * 9 / 8 + 2 * chunks + 5_000
         assert index.blocks.cap() <= index.blocks.len() * 3 / 2 + 80
     }
+    // The start of these texts says nothing about the rest.
+    for part in ["\n", "let a = 1;\n"] {
+        let index = Index.new("${repeat(part, 60_000)}${repeat("a", 4_000_000)}")
+        assert index.lines.cap() <= index.count * 25 + 2 * (index.len / CHUNK + 1) + 5_000
+    }
+}
+
+/// Traps if `Index.new` makes room for only a few more lines at a time.
+@budget(max_heap_allocs: 8)
+priv fn build_uneven(text: str) -> Index { Index.new(text) }
+
+test "a text with many short lines at its end needs few allocations" {
+    let index = build_uneven("${repeat("a", 4_000_000)}${repeat("\n", 40_000)}")
+    assert index.count == 40_001
 }
