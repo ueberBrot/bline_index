@@ -59,20 +59,30 @@ priv fn Model.add(mut model: Model, offset: u64, bytes: u64, units: u64) {
 // The next three functions decide the error of each invalid input. No other test names an error.
 
 priv fn Model.position(model: Model, offset: u64) -> Position fails { Error } {
-    if offset >= model.positions.len() { fail .OutOfRange }
-    let .Some(position) = model.positions[offset] else { fail .InsideCharacter }
+    let last = model.positions.len() - 1
+    if offset > last { fail .OffsetOutOfRange { offset, last } }
+    let .Some(position) = model.positions[offset] else {
+        let start = offset
+        while model.positions[start] is .None { start -= 1 }
+        fail .InsideCharacter { start }
+    }
     position
 }
 
 priv fn Model.offset(model: Model, position: Position) -> u64 fails { Error } {
-    if position.line >= model.lines.len() { fail .OutOfRange }
-    if position.column >= model.columns[position.line].len() { fail .OutOfRange }
-    let .Some(offset) = model.columns[position.line][position.column] else { fail .InsideCharacter }
+    model.line(position.line)?
+    let Position { line, column } = position
+    let last = model.columns[line].len() - 1
+    if column > last { fail .ColumnOutOfRange { line, column, last } }
+    let .Some(offset) = model.columns[line][column] else {
+        // `offset_clamped` goes back to the start of the character too.
+        fail .InsideCharacter { start: model.offset_clamped(position) }
+    }
     offset
 }
 
 priv fn Model.line(model: Model, number: u64) -> Line fails { Error } {
-    if number >= model.lines.len() { fail .OutOfRange }
+    if number >= model.lines.len() { fail .LineOutOfRange { line: number, last: model.lines.len() - 1 } }
     model.lines[number]
 }
 
@@ -323,11 +333,31 @@ test "other separators and a byte order mark are normal characters" {
     assert index.position(text.len(), .Utf32)? == at(0, 12)
 }
 
+test "each error says what is wrong and what is valid" {
+    let index = Index.new("é\nab\r\n")
+    let messages: [(Option<Error>, str); 4] = [
+        ((try index.position(9, .Utf8)).err(), "offset 9 is after the end of the text; the last valid offset is 7"),
+        ((try index.line(3)).err(), "line 3 is after the last line; lines count from 0, and the last one is 2"),
+        (
+            (try index.offset(at(1, 4), .Utf8)).err(),
+            "column 4 of line 1 is after the end of the line, which has 3 as its last column; use offset_clamped to round down",
+        ),
+        (
+            (try index.position(1, .Utf8)).err(),
+            "offset or column is inside the character at byte 0; use the start of the character",
+        ),
+    ]
+    for (error, message) in messages {
+        let .Some(error) = error else { assert false; return }
+        assert "$error" == message
+    }
+}
+
 // Cost.
 
 /// Traps if the lookups take 20,000 steps. A scan of a text with 100,000 bytes takes more.
 @budget(max_steps: 20_000, max_heap_allocs: 0)
-priv fn look_up(index: Index, offset: u64) -> [u64; 2] fails { Error } {
+priv fn look_up_all(index: Index, offset: u64) -> [u64; 2] fails { Error } {
     let position = index.position(offset, .Utf16)?
     index.line(position.line)?
     [index.offset(position, .Utf16)?, index.offset_clamped(position, .Utf16)]
@@ -345,7 +375,7 @@ test "a lookup does not scan the text" {
     }
     let index = Index.new(text)
     for offset in [end - 2, end, text.len()] {
-        assert look_up(index, offset)? == [offset, offset]
+        assert look_up_all(index, offset)? == [offset, offset]
     }
 }
 

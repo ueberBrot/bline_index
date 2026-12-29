@@ -62,13 +62,24 @@ Lines and columns count from 0, as in the Language Server Protocol (LSP). Add 1 
 
 - `position` accepts each offset at the start of a character, and the length of the text. `offset` returns the same offset for the result.
 - The line break belongs to the line that it ends. In `"ab\r\n"`, the `\r` is at column 2 and the `\n` at column 3.
-- An offset after the end of the text fails with `OutOfRange`. So does a line that the text does not have, or a column after the end of the line and its line break.
-- An offset between the bytes of a character fails with `InsideCharacter`. So does a column between those bytes or between the two halves of a surrogate pair.
 - `offset_clamped` never fails. Use it for positions from an editor:
   - A column after the end of the line gives the end of the line, before its line break. LSP requires this. The column between `\r` and `\n` gives the offset of the `\r`.
   - A line after the last one gives the end of the text.
   - A column inside a character gives the start of that character.
 - A byte order mark at the start of the text counts as a character. If your editor does not count it, remove it before you build the index. Offsets then count from the first byte after the mark.
+
+### Errors
+
+An error prints as a message with the values and the way to fix it. Match on the variant in code:
+
+| Variant | Meaning |
+|---|---|
+| `.OffsetOutOfRange { offset, last }` | The offset is greater than the length of the text. |
+| `.LineOutOfRange { line, last }` | The text does not have this line. |
+| `.ColumnOutOfRange { line, column, last }` | The column is after the end of the line and its line break. |
+| `.InsideCharacter { start }` | The offset or column is between the bytes of a character, or between the two halves of a surrogate pair. |
+
+`last` is the greatest valid value. `start` is the byte offset of the character.
 
 ### Cost
 

@@ -28,13 +28,29 @@ pub struct Line {
     pub end: u64,
 }
 
-@derive(Copy, Eq, Show)
+/// Why there is no answer. `last` is the greatest value that is valid.
+@derive(Copy, Eq)
 pub enum Error {
-    /// The text does not have this offset, line or column.
-    OutOfRange,
+    /// The offset is greater than the length of the text.
+    OffsetOutOfRange { offset: u64, last: u64 },
+    /// The text does not have this line.
+    LineOutOfRange { line: u64, last: u64 },
+    /// The column is after the end of the line and its line break.
+    ColumnOutOfRange { line: u64, column: u64, last: u64 },
     /// The offset or column is inside a character: between the bytes of its UTF-8 form, or between
-    /// the two halves of a UTF-16 surrogate pair.
-    InsideCharacter,
+    /// the two halves of a UTF-16 surrogate pair. `start` is the offset of the character.
+    InsideCharacter { start: u64 },
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(match x {
+            .OffsetOutOfRange { offset, last } => "offset $offset is after the end of the text; the last valid offset is $last",
+            .LineOutOfRange { line, last } => "line $line is after the last line; lines count from 0, and the last one is $last",
+            .ColumnOutOfRange { line, column, last } => "column $column of line $line is after the end of the line, which has $last as its last column; use offset_clamped to round down",
+            .InsideCharacter { start } => "offset or column is inside the character at byte $start; use the start of the character",
+        })
+    }
 }
 
 /// Neighboring characters that all have `width` bytes. `width` is 2, 3 or 4.
@@ -93,12 +109,13 @@ pub fn Index.new(text: str) -> Index {
 /// The length of the text is a valid offset. The offset between `\r` and `\n` is a valid offset too,
 /// one column after the `\r`.
 ///
-/// Fails with `OutOfRange` if `offset` is greater than the length of the text, and with
+/// Fails with `OffsetOutOfRange` if `offset` is greater than the length of the text, and with
 /// `InsideCharacter` if it is not at the start of a character.
 pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails { Error } {
-    if offset > index.len { fail .OutOfRange }
+    if offset > index.len { fail .OffsetOutOfRange { offset, last: index.len } }
     let count = count_before(index.runs, offset, unit)
-    if offset_at(index.runs, count, unit) != offset { fail .InsideCharacter }
+    let start = offset_at(index.runs, count, unit)
+    if start != offset { fail .InsideCharacter { start } }
     let line = index.lines.view_of().partition_point { l => l.start <= offset } - 1
     Position { line, column: count - count_before(index.runs, index.lines[line].start, unit) }
 }
@@ -106,22 +123,23 @@ pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails {
 /// Returns the byte offset of `position`. It is the inverse of `position`: for each offset that
 /// `position` accepts, the way there and back returns the same offset.
 ///
-/// Fails with `OutOfRange` if the text does not have that line, or if the column is after the end of
-/// the line and its line break. Fails with `InsideCharacter` if the column is not at the start of a
-/// character.
+/// Fails with `LineOutOfRange` if the text does not have that line, with `ColumnOutOfRange` if the
+/// column is after the end of the line and its line break, and with `InsideCharacter` if the column is
+/// not at the start of a character.
 pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails { Error } {
     let line = index.line(position.line)?
-    // A column never counts more than the bytes. This also keeps the sum below from overflowing.
-    if position.column > index.len - line.start { fail .OutOfRange }
-    let count = count_before(index.runs, line.start, unit) + position.column
-    let last = match index.lines.get_view(position.line + 1) {
+    let start = count_before(index.runs, line.start, unit)
+    let end = match index.lines.get_view(position.line + 1) {
         // The last column of this line is just before the next line.
         .Some(next) => count_before(index.runs, next.start, unit) - 1,
         .None => count_before(index.runs, index.len, unit),
     }
-    if count > last { fail .OutOfRange }
+    if position.column > end - start {
+        fail .ColumnOutOfRange { line: position.line, column: position.column, last: end - start }
+    }
+    let count = start + position.column
     let offset = offset_at(index.runs, count, unit)
-    if count_before(index.runs, offset, unit) != count { fail .InsideCharacter }
+    if count_before(index.runs, offset, unit) != count { fail .InsideCharacter { start: offset } }
     offset
 }
 
@@ -143,9 +161,9 @@ pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64
 
 /// Returns where line `number` starts and ends, without its line break. Lines count from 0.
 ///
-/// Fails with `OutOfRange` if the text does not have that line.
+/// Fails with `LineOutOfRange` if the text does not have that line.
 pub fn Index.line(index: Index, number: u64) -> Line fails { Error } {
-    if number >= index.lines.len() { fail .OutOfRange }
+    if number >= index.lines.len() { fail .LineOutOfRange { line: number, last: index.lines.len() - 1 } }
     index.lines[number]
 }
 
