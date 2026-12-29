@@ -337,7 +337,7 @@ priv fn check_wide(len: u64, text: str) needs { std.test.Asserts } fails { Error
 
 /// Up to 2 GB, `lines` and `blocks` have the whole numbers. After that, they have the low 32 bits.
 test "a text of more than 2 GB" {
-    let text = "${repeat("a€", 300)}\n${repeat("é\n", 600)}${repeat("b", 600)}\r\n${repeat("c\r", 200)}${repeat("😀é", 500)}\r\n"
+    let text = "${repeat("a€", 300)}\n${repeat("é\n", 600)}${repeat("b", 600)}\r\n${repeat("c\r", 200)}${repeat("😀é", 500)}\r\n${repeat("😀", 500)}${repeat("a", 2_000)}\r\n"
     // The numbers after the two last lengths start at 0 again in different places of `text`. The last length
     // is also just before a multiple of `WIDE_STEP`.
     for len in [1u64 << 31, 1 << 32, (1 << 32) - 1024, (1 << 32) / 3 * 4 / CHUNK * CHUNK, (1 << 33) - 1024] {
@@ -618,6 +618,8 @@ test "an index has little spare capacity" {
         let index = Index.new("${repeat(part, 60_000)}${repeat("a", 4_000_000)}")
         assert index.lines.cap() <= index.count * 25 + 2 * (index.len / CHUNK + 1) + 5_000
     }
+    let index = Index.new("${repeat("€", 60_000)}${repeat("a", 8_000_000)}")
+    assert index.blocks.cap() <= index.blocks.len() * 5 + 80
 }
 
 /// Traps if `Index.new` makes room for only a few more lines at a time.

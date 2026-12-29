@@ -86,9 +86,10 @@ priv struct Block {
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
 /// An index stores 4 bytes for each line and 8 bytes for each chunk of 256 bytes. A chunk with a non-ASCII
-/// character takes 64 bytes more. Spare capacity can add to that, mostly if a text starts with many short lines
-/// and goes on with long ones, but at most about 100 bytes for each line. A lookup by offset goes straight to the
-/// lines of one chunk. In a text with non-ASCII characters, a lookup by column searches in one line.
+/// character takes 64 bytes more. Spare capacity can add about 16 KB or an eighth. If the rest of a text is
+/// very different from its start, it can add up to 100 bytes for each line and 256 bytes for each chunk with a
+/// non-ASCII character. A lookup by offset goes straight to the lines of one chunk. In a text with non-ASCII
+/// characters, a lookup by column searches in one line.
 pub struct Index {
     priv len: u64,
     /// The number of lines.
