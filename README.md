@@ -1,11 +1,11 @@
-# line_index
+# bline_index
 
 A Blood library that converts between byte offsets in a UTF-8 text and line and column positions, in both directions. You build an index once and then look up many positions. It is for parsers, linters and language servers.
 
 ## Install
 
 ```sh
-blood pkg add github:ueberBrot/blood-line-index@v0.1.0 --name line_index
+blood pkg add github:ueberBrot/bline_index@v0.1.0
 ```
 
 The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
@@ -19,12 +19,12 @@ namespace examples.basic
 
 test "convert between offsets and positions" {
     let text = "let a = 1\nlet 😀 = 2\n"
-    let index = line_index.Index.new(text)
+    let index = bline_index.Index.new(text)
 
     // The `=` in the second line. The emoji has 4 bytes and 2 UTF-16 code units.
     let offset = text.find("= 2")?
     let position = index.position(offset, .Utf16)?
-    assert position == line_index.Position { line: 1, column: 7 }
+    assert position == bline_index.Position { line: 1, column: 7 }
     assert index.offset(position, .Utf16)? == offset
 
     let line = index.line(position.line)?

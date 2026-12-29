@@ -1,5 +1,5 @@
 /// Converts between byte offsets in a UTF-8 text and line and column positions.
-namespace line_index
+namespace bline_index
 
 /// What a column counts. The names match the position encodings of the Language Server Protocol.
 @derive(Copy, Eq, Show)
