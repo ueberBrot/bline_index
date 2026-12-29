@@ -65,15 +65,15 @@ Lines and columns count from 0, as in the Language Server Protocol (LSP). Add 1 
 - An offset after the end of the text fails with `OutOfRange`. So does a line that the text does not have, or a column after the end of the line and its line break.
 - An offset between the bytes of a character fails with `InsideCharacter`. So does a column between those bytes or between the two halves of a surrogate pair.
 - `offset_clamped` never fails. Use it for positions from an editor:
-  - A column after the end of the line gives the end of the line, before its line break. LSP requires this.
+  - A column after the end of the line gives the end of the line, before its line break. LSP requires this. The column between `\r` and `\n` gives the offset of the `\r`.
   - A line after the last one gives the end of the text.
   - A column inside a character gives the start of that character.
-- A byte order mark at the start of the text counts as a character. If your editor does not count it, remove it before you build the index.
+- A byte order mark at the start of the text counts as a character. If your editor does not count it, remove it before you build the index. Offsets then count from the first byte after the mark.
 
 ### Cost
 
 - `Index.new` reads the text once. The index does not keep the text, so build a new one when the text changes.
-- An index stores 16 bytes for each line, and 40 bytes for each run of neighboring non-ASCII characters with the same UTF-8 length.
+- An index stores 16 bytes for each line, and 40 bytes for each run of neighboring non-ASCII characters with the same UTF-8 length. Spare capacity can double that.
 - `position`, `offset` and `offset_clamped` do a few binary searches over the lines and runs. They do not read the text and do not allocate memory. `line` reads one entry.
 
 ## License

@@ -166,10 +166,11 @@ test "a line is the range without its line break" {
     assert (try index.line(4)).err() == .Some(.OutOfRange)
 }
 
-/// Traps if two lookups take 20,000 steps. A scan of a text with 100,000 bytes takes more.
+/// Traps if three lookups take 20,000 steps. A scan of a text with 100,000 bytes takes more.
 @budget(max_steps: 20_000, max_heap_allocs: 0)
-priv fn look_up_twice(index: Index, offset: u64) -> u64 fails { Error } {
-    index.offset(index.position(offset, .Utf16)?, .Utf16)?
+priv fn look_up(index: Index, offset: u64) -> [u64; 2] fails { Error } {
+    let position = index.position(offset, .Utf16)?
+    [index.offset(position, .Utf16)?, index.offset_clamped(position, .Utf16)]
 }
 
 test "a lookup does not scan the text" {
@@ -184,7 +185,7 @@ test "a lookup does not scan the text" {
     }
     let index = Index.new(text)
     for offset in [end - 2, end, text.len()] {
-        assert look_up_twice(index, offset)? == offset
+        assert look_up(index, offset)? == [offset, offset]
     }
 }
 
@@ -247,6 +248,18 @@ test "an offset becomes the right position and comes back" {
     }
 }
 
+/// The last offset in the line of `position`, before its line break, that is not after `position`.
+priv fn slow_clamped(text: str, index: Index, position: Position, unit: Unit) -> u64 {
+    let .Ok(line) = try index.line(position.line) else { return text.len() }
+    let clamped = line.start
+    for offset in line.start..line.end + 1 {
+        if text.is_char_boundary(offset) && slow_position(text, offset, unit).column <= position.column {
+            clamped = offset
+        }
+    }
+    clamped
+}
+
 test "a position either fails or comes back" {
     verify.property(seed: 2, trials: 500) { mut t =>
         let text = draw_text(mut t)
@@ -256,10 +269,9 @@ test "a position either fails or comes back" {
             for line in 0..8 {
                 for column in 0..16 {
                     let clamped = index.offset_clamped(at(line, column), unit)
-                    good = good && text.is_char_boundary(clamped)
+                    good = good && clamped == slow_clamped(text, index, at(line, column), unit)
                     if (try index.offset(at(line, column), unit)).ok() is .Some(offset) {
                         good = good && (try index.position(offset, unit)).ok() == .Some(at(line, column))
-                        good = good && clamped <= offset
                     }
                 }
             }

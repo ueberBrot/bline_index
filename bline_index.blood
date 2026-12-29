@@ -55,7 +55,8 @@ priv struct Run {
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
 /// An index stores 16 bytes for each line and 40 bytes for each run of non-ASCII characters with the
-/// same UTF-8 length. A lookup is a few binary searches over those lists.
+/// same UTF-8 length. Spare capacity can double that. A lookup is a few binary searches over those
+/// lists.
 pub struct Index {
     priv len: u64,
     priv lines: Vec<Line>,
@@ -128,8 +129,9 @@ pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails {
 /// for positions from an editor.
 ///
 /// A column after the end of the line gives the end of the line, as the Language Server Protocol
-/// requires. The end of the line is before its line break. A line after the last one gives the end
-/// of the text. A column inside a character gives the start of that character.
+/// requires. The end of the line is before its line break, so the column between `\r` and `\n` gives
+/// the offset of the `\r`. A line after the last one gives the end of the text. A column inside a
+/// character gives the start of that character.
 pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64 {
     if position.line >= index.lines.len() { return index.len }
     let line = index.lines[position.line]
