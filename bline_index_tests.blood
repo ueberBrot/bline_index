@@ -247,6 +247,37 @@ priv fn note_cases(mut reach: verify.ReachTracker, text: str) {
             reach.sometimes("an edge inside $wide bytes", width == wide && !text.is_char_boundary(edge * 64))
         }
     }
+    note_blocks(mut reach, text)
+}
+
+/// Notes the hard cases for the blocks of `Index.new`. A block ends before a character that does not fit,
+/// so the blocks after it do not start at a multiple of 64.
+priv fn note_blocks(mut reach: verify.ReachTracker, text: str) {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    // The stored blocks since the last line break.
+    let stored: u64 = 0
+    while start < bytes.len() {
+        let block = bytes[start..std.num.min(start + 64, bytes.len())]
+        let has_break = block.any { b => is_break(b) }
+        if start % 64 != 0 {
+            reach.sometimes("`\\r\\n` over an edge that moved", bytes[start - 1] == '\r' && bytes[start] == '\n')
+            reach.sometimes("a line that starts at an edge that moved", is_break(bytes[start - 1]) && bytes[start] != '\n')
+        }
+        if block.any({ b => b >= 0x80 }) {
+            let end = text.floor_char_boundary(start + 64)
+            for cut in 0..4 {
+                reach.sometimes("a block that is $cut bytes shorter", block.len() == 64 && end == start + 64 - cut)
+            }
+            stored = if has_break { 0 } else { stored + 1 }
+            reach.sometimes("a line with three stored blocks", stored == 3)
+            start = end
+        } else {
+            reach.sometimes("an ASCII block after a stored block", stored > 0)
+            stored = 0
+            start += 64
+        }
+    }
 }
 
 test "long random texts" {
@@ -364,7 +395,7 @@ priv fn look_up_all(index: Index, offset: u64) -> [u64; 2] fails { Error } {
 }
 
 test "a lookup does not scan the text" {
-    // One long line with a new run at every other character, then many short lines.
+    // One long line in which every other character is `é`, then many short lines.
     let text = ""
     for _ in 0..20_000 {
         text.push("aé")
@@ -390,12 +421,14 @@ test "an index is built in one pass" {
     }
 }
 
-test "an index stores each line and each run once" {
-    // The runs are `éß`, `€漢`, `é`, `ß`, `😀` and the last 1,000 bytes. U+007F is ASCII. The last run
-    // starts at an even offset, so that some of its characters start at the edge of a block.
-    let index = Index.new("éß€漢é\nßa\u{7f}😀a${repeat("é", 1_000)}")
+test "an index stores each line and each block once" {
+    // `é` is at offset 63, so it starts the second block. The ASCII text after that has no block.
+    // U+007F is ASCII.
+    let index = Index.new("€${repeat("a", 60)}é${repeat("\u{7f}", 1_000)}\n")
     assert index.lines.len() == 2
-    assert index.runs.len() == 6
-    assert std.mem.size_of<Line>() == 16
-    assert std.mem.size_of<Run>() == 40
+    assert index.blocks.len() == 2
+    // A block has room for 21 characters of 3 bytes.
+    assert Index.new(repeat("€", 6_300)).blocks.len() == 100
+    assert std.mem.size_of<Start>() == 16
+    assert std.mem.size_of<Block>() == 40
 }

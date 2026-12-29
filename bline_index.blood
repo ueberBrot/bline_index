@@ -53,15 +53,31 @@ impl std.Show for Error {
     }
 }
 
-/// Neighboring characters that all have `width` bytes. `width` is 2, 3 or 4.
+/// Where a line starts.
 @derive(Copy)
-priv struct Run {
+priv struct Start {
+    offset: u64,
+    /// Two times the number of blocks that start before the line, plus 1 if the line comes after `\r\n`.
+    packed: u64,
+}
+
+/// Up to 64 bytes of the text with a non-ASCII character. A character is never split between two
+/// blocks, so a block can be a few bytes shorter. Text that is not in a block is ASCII.
+@derive(Copy)
+priv struct Block {
     start: u64,
-    end: u64,
-    width: u64,
-    /// The UTF-16 code units and the code points in the text before `start`.
-    utf16: u64,
-    utf32: u64,
+    utf16: Skipped,
+    utf32: Skipped,
+}
+
+/// The bytes that do not start a unit. An offset minus the skipped bytes before it is the number of
+/// units before it.
+@derive(Copy)
+priv struct Skipped {
+    /// The number of these bytes in the text before the block.
+    before: u64,
+    /// Bit `i` is set if byte `i` of the block is one of them.
+    bits: u64,
 }
 
 /// The line breaks and non-ASCII characters of one text. It does not keep the text. If the text
@@ -70,38 +86,51 @@ priv struct Run {
 /// A line ends with `\n`, `\r\n` or a lone `\r`. The line break belongs to the line that it ends,
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
-/// An index stores 16 bytes for each line and 40 bytes for each run of non-ASCII characters with the
-/// same UTF-8 length. Spare capacity can double that. A lookup is a few binary searches over those
-/// lists.
+/// An index stores 16 bytes for each line and 40 bytes for each block of up to 64 bytes with a
+/// non-ASCII character. Spare capacity can double that. A lookup is a binary search over the lines,
+/// over the blocks of one line, or both.
 pub struct Index {
     priv len: u64,
-    priv lines: Vec<Line>,
-    priv runs: Vec<Run>,
+    priv lines: Vec<Start>,
+    priv blocks: Vec<Block>,
 }
 
 /// Reads `text` once from start to end.
 pub fn Index.new(text: str) -> Index {
     let bytes: [u8] = text
-    let lines: Vec<Line> = []
-    let runs: Vec<Run> = []
-    let start: u64 = 0
+    let lines: Vec<Start> = [Start { offset: 0, packed: 0 }]
+    let blocks: Vec<Block> = []
+    let before16: u64 = 0
+    let before32: u64 = 0
     let at: u64 = 0
     while at < bytes.len() {
-        let byte = bytes[at]
-        if byte == '\n' || byte == '\r' {
-            lines.push(Line { start, end: at })
-            at += if byte == '\r' && at + 1 < bytes.len() && bytes[at + 1] == '\n' { 2 } else { 1 }
-            start = at
-        } else if byte < 0x80 {
-            at += 1
-        } else {
-            let width = std.text.scalar_len(byte)
-            add_character(mut runs, at, width)
-            at += width
+        let start = at
+        let block = std.simd.u8x64.load_tail(bytes, start, 0)
+        let next = std.simd.u8x64.load_tail(bytes, start + 1, 0)
+        // The last byte of each line break.
+        let ends = ((block == '\n') | ((block == '\r') & (next != '\n'))).bitmask()
+        at += 64
+        if (block >= 0x80).any() {
+            at = text.floor_char_boundary(at)
+            let inside = ((block & std.simd.u8x64.splat(0xc0)) == 0x80).bitmask() & std.u64.mask_below(at - start)
+            // The second byte of a 4-byte character starts the second half of its surrogate pair.
+            let inside16 = inside & ~((block >= 0xf0).bitmask() << 1)
+            blocks.push(Block {
+                start,
+                utf16: Skipped { before: before16, bits: inside16 },
+                utf32: Skipped { before: before32, bits: inside },
+            })
+            before16 += inside16.popcount()
+            before32 += inside.popcount()
+        }
+        while ends != 0 {
+            let end = start + ends.trailing_zeros()
+            let after_crlf = end > 0 && bytes[end - 1] == '\r' && bytes[end] == '\n'
+            lines.push(Start { offset: end + 1, packed: blocks.len() * 2 + (if after_crlf { 1 } else { 0 }) })
+            ends = ends.clear_lowest()
         }
     }
-    lines.push(Line { start, end: at })
-    Index { len: at, lines, runs }
+    Index { len: bytes.len(), lines, blocks }
 }
 
 /// Returns the position of the byte `offset`.
@@ -113,11 +142,13 @@ pub fn Index.new(text: str) -> Index {
 /// `InsideCharacter` if it is not at the start of a character.
 pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails { Error } {
     if offset > index.len { fail .OffsetOutOfRange { offset, last: index.len } }
-    let count = count_before(index.runs, offset, unit)
-    let start = offset_at(index.runs, count, unit)
+    let line = index.lines.view_of().partition_point { l => l.offset <= offset } - 1
+    let .Some(block) = index.find(line, offset, .Utf8) else {
+        return Position { line, column: offset - index.lines[line].offset }
+    }
+    let start = block.character_start(offset)
     if start != offset { fail .InsideCharacter { start } }
-    let line = index.lines.view_of().partition_point { l => l.start <= offset } - 1
-    Position { line, column: count - count_before(index.runs, index.lines[line].start, unit) }
+    Position { line, column: block.count(offset, unit) - index.count_before(line, unit) }
 }
 
 /// Returns the byte offset of `position`. It is the inverse of `position`: for each offset that
@@ -127,20 +158,19 @@ pub fn Index.position(index: Index, offset: u64, unit: Unit) -> Position fails {
 /// column is after the end of the line and its line break, and with `InsideCharacter` if the column is
 /// not at the start of a character.
 pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails { Error } {
-    let line = index.line(position.line)?
-    let start = count_before(index.runs, line.start, unit)
-    let end = match index.lines.get_view(position.line + 1) {
-        // The last column of this line is just before the next line.
-        .Some(next) => count_before(index.runs, next.start, unit) - 1,
-        .None => count_before(index.runs, index.len, unit),
+    let Position { line, column } = position
+    index.line(line)?
+    // The last column of a line is just before the next line.
+    let last = if line + 1 < index.lines.len() { index.lines[line + 1].offset - 1 } else { index.len }
+    // No line has more columns than the text has bytes. A greater column could overflow in `offset_at`.
+    if column <= index.len {
+        let (offset, start) = index.offset_at(line, column, unit)
+        if offset <= last {
+            if start != offset { fail .InsideCharacter { start } }
+            return offset
+        }
     }
-    if position.column > end - start {
-        fail .ColumnOutOfRange { line: position.line, column: position.column, last: end - start }
-    }
-    let count = start + position.column
-    let offset = offset_at(index.runs, count, unit)
-    if count_before(index.runs, offset, unit) != count { fail .InsideCharacter { start: offset } }
-    offset
+    fail .ColumnOutOfRange { line, column, last: index.position(last, unit)?.column }
 }
 
 /// Returns the byte offset of `position`, or of a valid position before it. It never fails. Use it
@@ -151,12 +181,10 @@ pub fn Index.offset(index: Index, position: Position, unit: Unit) -> u64 fails {
 /// the offset of the `\r`. A line after the last one gives the end of the text. A column inside a
 /// character gives the start of that character.
 pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64 {
-    if position.line >= index.lines.len() { return index.len }
-    let line = index.lines[position.line]
-    let start = count_before(index.runs, line.start, unit)
-    let end = count_before(index.runs, line.end, unit)
-    if position.column >= end - start { return line.end }
-    offset_at(index.runs, start + position.column, unit)
+    let .Ok(line) = try index.line(position.line) else { return index.len }
+    let column = std.num.min(position.column, index.len)
+    let (_, start) = index.offset_at(position.line, column, unit)
+    std.num.min(start, line.end)
 }
 
 /// Returns where line `number` starts and ends, without its line break. Lines count from 0.
@@ -164,64 +192,65 @@ pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64
 /// Fails with `LineOutOfRange` if the text does not have that line.
 pub fn Index.line(index: Index, number: u64) -> Line fails { Error } {
     if number >= index.lines.len() { fail .LineOutOfRange { line: number, last: index.lines.len() - 1 } }
-    index.lines[number]
-}
-
-/// Adds the character with `width` bytes at the offset `at`.
-priv fn add_character(mut runs: Vec<Run>, at: u64, width: u64) {
-    let last = runs.len()
-    if last > 0 && runs[last - 1].end == at && runs[last - 1].width == width {
-        runs[last - 1].end += width
-        return
+    let end = index.len
+    if number + 1 < index.lines.len() {
+        let next = index.lines[number + 1]
+        end = next.offset - 1 - next.packed % 2
     }
-    let utf16: u64 = if last == 0 { at } else { count_in(runs[last - 1], at, .Utf16) }
-    let utf32: u64 = if last == 0 { at } else { count_in(runs[last - 1], at, .Utf32) }
-    runs.push(Run { start: at, end: at + width, width, utf16, utf32 })
+    Line { start: index.lines[number].offset, end }
 }
 
-/// The units before `run`.
-priv fn first_count(run: Run, unit: Unit) -> u64 {
+/// The units in the text before `line`.
+priv fn Index.count_before(index: Index, line: u64, unit: Unit) -> u64 {
+    let start = index.lines[line]
+    let blocks = start.packed / 2
+    if blocks == 0 { start.offset } else { index.blocks[blocks - 1].count(start.offset, unit) }
+}
+
+/// The last block that has at most `count` units before it. `count` is in `line`. For `.Utf8`, it is
+/// an offset. `.None` means that the text up to there is ASCII.
+@inline(always)
+priv fn Index.find(index: Index, line: u64, count: u64, unit: Unit) -> Option<Block> {
+    let first = index.lines[line].packed / 2
+    let end = if line + 1 < index.lines.len() { index.lines[line + 1].packed / 2 } else { index.blocks.len() }
+    let i = first + index.blocks.view_of()[first..end].partition_point { b => b.start - b.skipped(unit).before <= count }
+    if i == 0 { .None } else { .Some(index.blocks[i - 1]) }
+}
+
+/// The offset of `column` in `line`, and the start of the character there. They differ if the column is
+/// inside a character. A column after the end of the line gives an offset after the end of the line.
+priv fn Index.offset_at(index: Index, line: u64, column: u64, unit: Unit) -> (u64, u64) {
+    let count = index.count_before(line, unit) + column
+    let .Some(block) = index.find(line, count, unit) else { return (count, count) }
+    let Skipped { before, bits } = block.skipped(unit)
+    let units = count + before - block.start
+    // Each skipped byte moves the result, and then there can be more of them before it.
+    let i = units
+    loop {
+        let moved = units + (bits & std.u64.mask_below(i + 1)).popcount()
+        if moved == i { break }
+        i = moved
+    }
+    (block.start + i, block.character_start(block.start + i))
+}
+
+priv fn Block.skipped(block: Block, unit: Unit) -> Skipped {
     match unit {
-        .Utf8 => run.start,
-        .Utf16 => run.utf16,
-        .Utf32 => run.utf32,
+        .Utf8 => Skipped { before: 0, bits: 0 },
+        .Utf16 => block.utf16,
+        .Utf32 => block.utf32,
     }
 }
 
-/// The units in one character of `run`.
-priv fn units_each(run: Run, unit: Unit) -> u64 {
-    match unit {
-        .Utf8 => run.width,
-        .Utf16 => if run.width == 4 { 2 } else { 1 },
-        .Utf32 => 1,
-    }
+/// The units in the text before `offset`, which is in the block or in the ASCII text after it.
+priv fn Block.count(block: Block, offset: u64, unit: Unit) -> u64 {
+    let Skipped { before, bits } = block.skipped(unit)
+    offset - before - (bits & std.u64.mask_below(offset - block.start)).popcount()
 }
 
-/// The units before `offset`, which is in `run` or in the ASCII text after it. Inside a character,
-/// it is the count before that character.
-priv fn count_in(run: Run, offset: u64, unit: Unit) -> u64 {
-    let end = std.num.min(offset, run.end)
-    first_count(run, unit) + (end - run.start) / run.width * units_each(run, unit) + (offset - end)
-}
-
-/// The units in the text before `offset`. Inside a character, it is the count before that character.
-priv fn count_before(runs: [Run], offset: u64, unit: Unit) -> u64 {
-    let i = runs.partition_point { r => r.start <= offset }
-    if i == 0 { offset } else { count_in(runs[i - 1], offset, unit) }
-}
-
-/// The offset that has `count` units before it. Inside a character, it is the start of that
-/// character.
-priv fn offset_at(runs: [Run], count: u64, unit: Unit) -> u64 {
-    let i = runs.partition_point { r => first_count(r, unit) <= count }
-    if i == 0 { return count }
-    let run = runs[i - 1]
-    let units = count - first_count(run, unit)
-    let characters = (run.end - run.start) / run.width
-    let each = units_each(run, unit)
-    if units < characters * each {
-        run.start + units / each * run.width
-    } else {
-        run.end + units - characters * each
-    }
+/// The start of the character at `offset`, which is in the block or in the ASCII text after it.
+priv fn Block.character_start(block: Block, offset: u64) -> u64 {
+    let i = offset - block.start
+    while i < 64 && block.utf32.bits.bit(i) { i -= 1 }
+    block.start + i
 }

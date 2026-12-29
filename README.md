@@ -84,8 +84,8 @@ An error prints as a message with the values and the way to fix it. Match on the
 ### Cost
 
 - `Index.new` reads the text once. The index does not keep the text, so build a new one when the text changes.
-- An index stores 16 bytes for each line, and 40 bytes for each run of neighboring non-ASCII characters with the same UTF-8 length. Spare capacity can double that.
-- `position`, `offset` and `offset_clamped` do a few binary searches over the lines and runs. They do not read the text and do not allocate memory. `line` reads one entry.
+- An index stores 16 bytes for each line, and 40 bytes for each block of up to 64 bytes with a non-ASCII character. ASCII text outside these blocks costs nothing. Spare capacity can double that.
+- `position` does a binary search over the lines. `position`, `offset` and `offset_clamped` search only the blocks of one line. They do not read the text and do not allocate memory. `line` needs no search.
 
 ## License
 
