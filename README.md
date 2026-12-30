@@ -1,6 +1,11 @@
 # bline_index
 
-A Blood library that converts between byte offsets in a UTF-8 text and line and column positions, in both directions. You build an index once and then look up many positions. It is for parsers, linters and language servers.
+A Blood library that converts between byte offsets in a UTF-8 text and line and column positions, for parsers, linters and language servers.
+
+> [!WARNING]
+> **Do not use `bline_index` in production.**
+>
+> It is written in [Blood](https://github.com/anomalyco/blood), a new language that is not stable yet. The API can change without notice. Nobody has reviewed the security of Blood or `bline_index`.
 
 ## Install
 
@@ -8,11 +13,9 @@ A Blood library that converts between byte offsets in a UTF-8 text and line and 
 blood pkg add github:ueberBrot/bline_index@v0.0.1
 ```
 
-The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
+You need Blood 0.0.26. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
 
 ## Example
-
-This is [`examples/basic_tests.blood`](examples/basic_tests.blood).
 
 ```blood
 namespace examples.basic
@@ -32,7 +35,7 @@ test "convert between offsets and positions" {
 }
 ```
 
-## Behavior
+## API
 
 ```blood
 pub fn Index.new(text: str) -> Index
@@ -42,9 +45,9 @@ pub fn Index.offset_clamped(index: Index, position: Position, unit: Unit) -> u64
 pub fn Index.line(index: Index, number: u64) -> Line fails { Error }
 ```
 
-Lines and columns count from 0, as in the Language Server Protocol (LSP). Add 1 to each to show them to a person.
+Build an index once, then look up many positions. The index does not keep the text. If the text changes, build a new one.
 
-`unit` is what a column counts:
+Lines and columns count from 0, as in the Language Server Protocol (LSP). `unit` is what a column counts:
 
 | Unit | A column counts | `é` | `€` | `😀` |
 |---|---|---|---|---|
@@ -52,43 +55,33 @@ Lines and columns count from 0, as in the Language Server Protocol (LSP). Add 1 
 | `.Utf16` | UTF-16 code units, the LSP default | 1 | 1 | 2 |
 | `.Utf32` | code points | 1 | 1 | 1 |
 
-### Lines
-
-- A line ends with `\n`, `\r\n` or a lone `\r`, as in LSP. Other separators, such as U+2028, do not end a line.
+- A line ends with `\n`, `\r\n` or a lone `\r`. The line break belongs to the line that it ends.
 - A text that ends with a line break has an empty last line. An empty text has one empty line.
-- `line` returns the byte offsets where a line starts and ends, without its line break.
+- `position` accepts each offset at the start of a character, and the length of the text.
+- `line` returns where a line starts and ends, without its line break.
+- A byte order mark counts as a character. If your editor does not count it, remove it first.
 
-### Offsets and positions
+For positions from an editor, use `offset_clamped`. It never fails:
 
-- `position` accepts each offset at the start of a character, and the length of the text. `offset` returns the same offset for the result.
-- The line break belongs to the line that it ends. In `"ab\r\n"`, the `\r` is at column 2 and the `\n` at column 3.
-- `offset_clamped` never fails. Use it for positions from an editor:
-  - A column after the end of the line gives the end of the line, before its line break. LSP requires this. The column between `\r` and `\n` gives the offset of the `\r`.
-  - A line after the last one gives the end of the text.
-  - A column inside a character gives the start of that character.
-- A byte order mark at the start of the text counts as a character. If your editor does not count it, remove it before you build the index. Offsets then count from the first byte after the mark.
+- A column after the end of the line gives the end of the line, before its line break.
+- A line after the last one gives the end of the text.
+- A column inside a character gives the start of that character.
 
-### Errors
+## Errors
 
-An error prints as a message with the wrong value and a valid one. Match on the variant in code:
-
-| Variant | Meaning |
+| Error | Cause |
 |---|---|
-| `.OffsetOutOfRange { offset, last }` | The offset is greater than the length of the text. |
-| `.LineOutOfRange { line, last }` | The text does not have this line. |
-| `.ColumnOutOfRange { line, column, last }` | The column is after the end of the line and its line break. |
-| `.OffsetInsideCharacter { offset, start }` | The offset is between the bytes of a character. |
-| `.ColumnInsideCharacter { line, column, start }` | The column is between the bytes of a character, or between the two halves of its surrogate pair. |
+| `OffsetOutOfRange { offset, last }` | The offset is after the end of the text. |
+| `LineOutOfRange { line, last }` | The text does not have this line. |
+| `ColumnOutOfRange { line, column, last }` | The column is after the end of the line and its line break. |
+| `OffsetInsideCharacter { offset, start }` | The offset is between the bytes of a character. |
+| `ColumnInsideCharacter { line, column, start }` | The column is inside a character. |
 
-`last` is the greatest valid value. `start` is the byte offset of the character.
+`last` is the greatest valid value, and `start` is the byte offset of the character.
 
-### Cost
+## Memory
 
-- `Index.new` takes time in proportion to the text. The index does not keep the text, so build a new one when the text changes.
-- An index stores 16 bytes for each line and 8 bytes for each block of 64 bytes. If the text has a non-ASCII character, it stores 32 bytes more for each block. There is always room for a line in every 32 bytes. With shorter lines, spare capacity can double the part for the lines.
-- `position` looks only at the lines in the block of the offset. `line` needs no search.
-- `offset` and `offset_clamped` do a binary search in the line, but only if the text has a non-ASCII character and `unit` is not `.Utf8`.
-- A lookup does not read the text and does not allocate memory.
+An index stores 16 bytes for each line and 8 bytes for each 64 bytes of text. If the text is not only ASCII, it stores 32 bytes more for each 64 bytes. Spare room for more lines comes on top. A lookup allocates nothing.
 
 ## License
 
