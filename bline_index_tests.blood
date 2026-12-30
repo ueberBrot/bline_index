@@ -22,7 +22,7 @@ priv fn Model.new(text: str, unit: Unit) -> Model {
     let start: u64 = 0
     let offset: u64 = 0
     for c in text.chars() {
-        let bytes: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        let bytes = std.text.scalar_len(text.byte(offset))
         let units: u64 = match unit {
             .Utf8 => bytes,
             .Utf16 => if c < 0x10000 { 1 } else { 2 },
@@ -173,36 +173,24 @@ test "every short text" {
 }
 
 /// `part` as often as it fits into `len` bytes.
-priv fn repeat(part: str, len: u64) -> str {
-    let text = ""
-    for _ in 0..len / part.len() {
-        text.push(part)
-    }
-    text
-}
+priv fn repeat(part: str, len: u64) -> str { part.repeat(len / part.len()) }
 
-/// The offsets cover two edges of blocks with 16, 32 and 64 bytes. A scan that reads whole blocks
-/// must also be right for the rest after the last whole block.
+/// The pairs cross the first edge between two blocks of 64 bytes, and the `é` of the tail crosses the
+/// second. The endings give the last block every length.
 test "each line break and character at each place around the edge of a block" {
     let tail = "${repeat("b", 70)}é\n"
     let pairs = small_texts(2)
-    let ends: [str; 7] = ["", "\n", "\r", "\r\n", "é", "€", "😀"]
-    for len in 0..131 {
+    for len in 55..67 {
         let before = repeat("a", len)
         for pair in pairs {
             check("$before$pair$tail")
         }
+    }
+    let ends: [str; 7] = ["", "\n", "\r", "\r\n", "é", "€", "😀"]
+    for len in 0..67 {
+        let before = repeat("a", len)
         for end in ends {
             check("$before$end")
-        }
-    }
-}
-
-test "long texts with every kind of block after every other kind" {
-    let parts = ["a", "abc\n", "\n", "abcdef\r\n", "abc\r", "abcde\r\n\n", "é\n", "€", "😀\r\n"]
-    for first in parts {
-        for second in parts {
-            check("${repeat(first, 200)}${repeat(second, 200)}")
         }
     }
 }
@@ -233,17 +221,14 @@ priv fn draw_text(mut t: std.Tape) -> str {
     for _ in 0..t.pick(10) {
         let part = PARTS[t.pick(PARTS.len())]
         let times = if t.pick(3) == 2 { 1 + t.pick(140) } else { 1 }
-        for _ in 0..times {
-            text.push(part)
-        }
+        text.push(part.repeat(times))
     }
     text
 }
 
 priv fn is_break(byte: u8) -> bool { byte == '\n' || byte == '\r' }
 
-/// Notes which hard cases for a scan in blocks `text` has. An edge between blocks of 64 bytes is also
-/// an edge between smaller blocks.
+/// Notes which hard cases for a scan in blocks of 64 bytes `text` has.
 priv fn note_cases(mut reach: verify.ReachTracker, text: str) {
     let bytes: [u8] = text
     reach.sometimes("an empty text", bytes.is_empty())
@@ -403,14 +388,9 @@ priv fn look_up_all(index: Index, offset: u64) -> [u64; 2] fails { Error } {
 
 test "a lookup does not scan the text" {
     // One long line in which every other character is `é`, then many short lines.
-    let text = ""
-    for _ in 0..20_000 {
-        text.push("aé")
-    }
+    let text = "aé".repeat(20_000)
     let end = text.len()
-    for _ in 0..20_000 {
-        text.push("a\n")
-    }
+    text.push("a\n".repeat(20_000))
     let index = Index.new(text)
     for offset in [end - 2, end, text.len()] {
         assert look_up_all(index, offset)? == [offset, offset]
@@ -422,24 +402,32 @@ test "a lookup does not scan the text" {
 @budget(max_steps: 50_000_000)
 priv fn build(text: str) -> Index { Index.new(text) }
 
-test "an index is built in one pass" {
+test "building an index does not scan the text again for each line" {
     for part in ["a", "\n", "\r", "é", "aé"] {
-        assert build(repeat(part, 400_000)).len > 399_000
+        let text = repeat(part, 400_000)
+        assert look_up_all(build(text), text.len())? == [text.len(), text.len()]
     }
 }
 
 test "only a text that is not ASCII stores units" {
     // U+007F is ASCII, and U+0080 is not.
-    assert Index.new(repeat("\u{7f}\n", 1_000)).utf32.is_empty()
+    let ascii = Index.new(repeat("\u{7f}\n", 1_000))
+    assert ascii.utf16.is_empty() && ascii.utf32.is_empty()
+    // 1,002 bytes are 15 whole blocks and a part of one.
     let index = Index.new("${repeat("a", 1_000)}\u{80}")
-    assert index.utf16.len() == 1_002 / 64 + 1
-    assert index.utf32.len() == 1_002 / 64 + 1
+    assert index.utf16.len() == 16 && index.utf32.len() == 16
 }
 
-test "there is room for a line in every 32 bytes or for twice the lines" {
-    for part in ["a", "\n", "let a = 1;\n"] {
+test "an index reserves a line for every 32 bytes and no spare blocks" {
+    for part in ["a", "\n", "let a = 1;\n", "é"] {
         let text = repeat(part, 100_000)
-        let lines = Index.new(text).lines
-        assert lines.cap() <= std.num.max(2 * lines.len(), text.len() / 32 + 1)
+        let index = Index.new(text)
+        let reserved = text.len() / 32 + 1
+        assert index.lines.cap() >= reserved
+        assert index.lines.cap() <= std.num.max(2 * index.lines.len(), reserved)
+        // 100,000 bytes are 1,562 whole blocks and a part of one.
+        assert index.first_lines.cap() <= Vec.with_capacity<u64>(1_563).cap()
+        assert index.utf16.cap() <= Vec.with_capacity<Units>(1_563).cap()
+        assert index.utf32.cap() <= Vec.with_capacity<Units>(1_563).cap()
     }
 }

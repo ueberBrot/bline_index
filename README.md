@@ -81,7 +81,7 @@ For positions from an editor, use `offset_clamped`. It never fails:
 
 ## Memory
 
-An index stores 16 bytes for each line and 8 bytes for each 64 bytes of text. If the text is not only ASCII, it stores 32 bytes more for each 64 bytes. Spare room for more lines comes on top. A lookup allocates nothing.
+An index stores 16 bytes for each line and 8 bytes for each 64 bytes of text. If the text is not only ASCII, it stores 32 bytes more for each 64 bytes. There is always room for a line in every 32 bytes, so an index takes at least 5/8 of the size of the text. With shorter lines, spare room can double the part for the lines. A lookup allocates nothing.
 
 ## License
 
