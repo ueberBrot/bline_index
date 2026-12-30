@@ -371,7 +371,7 @@ test "each error says what is wrong and what is valid" {
         ),
     ]
     for (error, message) in messages {
-        let .Some(error) = error else { assert false; return }
+        let assert .Some(error) = error
         assert "$error" == message
     }
 }
