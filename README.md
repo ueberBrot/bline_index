@@ -5,7 +5,7 @@ A Blood library that converts between byte offsets in a UTF-8 text and line and 
 ## Install
 
 ```sh
-blood pkg add github:ueberBrot/bline_index@v0.1.0
+blood pkg add github:ueberBrot/bline_index@v0.0.1
 ```
 
 The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
