@@ -72,13 +72,13 @@ priv struct Units {
 /// so a text that ends with a line break has an empty last line. An empty text has one empty line.
 ///
 /// An index stores 16 bytes for each line and 8 bytes for each block of 64 bytes. If the text has a
-/// non-ASCII character, it stores 32 bytes more for each block. There is always room for a line in every 32
-/// bytes. With shorter lines, spare capacity can double the part for the lines.
+/// non-ASCII character, it stores 32 bytes more for each block. There is always room for a line in
+/// every 32 bytes. With shorter lines, spare capacity can double the part for the lines.
 pub struct Index {
     priv len: u64,
     priv lines: Vec<Line>,
-    /// The line of the first byte of each block. The last block has less than 64 bytes and can be empty, so
-    /// the end of the text is in a block too.
+    /// The line of the first byte of each block. The last block has less than 64 bytes and can be
+    /// empty, so the end of the text is in a block too.
     priv first_lines: Vec<u64>,
     /// One entry for each block, or none if the text is ASCII.
     priv utf16: Vec<Units>,
@@ -89,7 +89,8 @@ pub struct Index {
 pub fn Index.new(text: str) -> Index {
     let bytes: [u8] = text
     let len = bytes.len()
-    // Source code has about one line in every 32 bytes. To grow step by step takes 1.3 to 1.5 times as long.
+    // Source code has about one line in every 32 bytes. Up to about 50 KB, to grow step by step takes
+    // 1.3 to 1.5 times as long.
     let lines = Vec.with_capacity<Line>(len / 32 + 1)
     let first_lines = Vec.with_capacity<u64>(len / 64 + 1)
     let start: u64 = 0
@@ -129,6 +130,7 @@ priv fn find_units(text: str) -> (Vec<Units>, Vec<Units>) {
     // Bit 0 is set if the last byte of the block before starts a 4-byte character.
     let carry: u64 = 0
     for number in 0..count {
+        // The zeros after the text count as characters, so the end of the text is a valid offset.
         let block = std.simd.u8x64.load_tail(bytes, number * 64, 0)
         let characters = ((block & std.simd.u8x64.splat(0xc0)) != 0x80).bitmask()
         // The second byte of a 4-byte character starts the second half of its surrogate pair.

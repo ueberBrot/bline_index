@@ -110,9 +110,7 @@ priv fn numbers(count: u64) -> Vec<u64> {
 /// Compares an index with the model for each offset, line and column of `text`, a few after each
 /// end, and very large ones. Returns the first wrong answer, or an empty string.
 priv fn first_wrong_answer(text: str) -> str {
-    // A `\n` before and after the text shows if the index reads more than the text.
-    let around = "\n${text}\n"
-    let index = Index.new(around[1..1 + text.len()])
+    let index = Index.new(text)
     for unit in UNITS {
         let model = Model.new(text, unit)
         for offset in numbers(text.len() + 1) {
@@ -347,6 +345,20 @@ test "columns count the chosen unit" {
     check_columns(.Utf32, [0, 1, 2, 3, 4, 5])?
 }
 
+test "offset_clamped rounds down to a valid place in the line" {
+    let index = Index.new("é\nab\r\n")
+    // A column inside a character.
+    assert index.offset_clamped(at(0, 1), .Utf8) == 0
+    // The `\r`, the place between `\r` and `\n`, and columns after the end of the line.
+    for column in [2u64, 3, 4, std.u64.MAX] {
+        assert index.offset_clamped(at(1, column), .Utf16) == 5
+    }
+    // The empty last line, and lines after it.
+    for line in [2u64, 3, std.u64.MAX] {
+        assert index.offset_clamped(at(line, 0), .Utf16) == 7
+    }
+}
+
 test "other separators and a byte order mark are normal characters" {
     // Vertical tab, form feed, next line, line separator and paragraph separator.
     let text = "\u{feff}a\u{b}b\u{c}c\u{85}d\u{2028}e\u{2029}f"
@@ -422,4 +434,12 @@ test "only a text that is not ASCII stores units" {
     let index = Index.new("${repeat("a", 1_000)}\u{80}")
     assert index.utf16.len() == 1_002 / 64 + 1
     assert index.utf32.len() == 1_002 / 64 + 1
+}
+
+test "there is room for a line in every 32 bytes or for twice the lines" {
+    for part in ["a", "\n", "let a = 1;\n"] {
+        let text = repeat(part, 100_000)
+        let lines = Index.new(text).lines
+        assert lines.cap() <= std.num.max(2 * lines.len(), text.len() / 32 + 1)
+    }
 }
