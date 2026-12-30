@@ -13,7 +13,7 @@ A Blood library that converts between byte offsets in a UTF-8 text and line and 
 blood pkg add github:ueberBrot/bline_index@v0.0.1
 ```
 
-You need Blood 0.0.26. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
+You need Blood 0.0.27. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
 
 ## Example
 
