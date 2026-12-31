@@ -1,5 +1,7 @@
 # bline_index
 
+[![BloodPkg](https://bloodpkg.org/badge/ueberbrot/bline_index.svg)](https://bloodpkg.org/pkg/ueberbrot/bline_index/)
+
 A Blood library that converts between byte offsets in a UTF-8 text and line and column positions, for parsers, linters and language servers.
 
 > [!WARNING]
